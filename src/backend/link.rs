@@ -1,0 +1,326 @@
+//! Another computer that runs Zipline. See [`crate::link`] for the protocol.
+
+use super::*;
+use crate::link::*;
+use std::io::Write;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Connections that were idle for longer are not used again, because the server may close them.
+const FRESH: Duration = Duration::from_secs(60);
+
+pub struct Link(Arc<Pool>);
+
+struct Pool {
+    host: String,
+    port: u16,
+    key: [u8; 32],
+    /// Ties all connections of this client together.
+    session: String,
+    idle: Mutex<Vec<(Wire, Instant)>>,
+    names: local::Local,
+}
+
+impl Pool {
+    fn dial(&self) -> Result<(Wire, String)> {
+        let mut last = err(ErrorKind::NotFound, format!("{} was not found", self.host));
+        let addrs = (self.host.as_str(), self.port).to_socket_addrs().map_err(|_| err(ErrorKind::NotFound, format!("{} was not found", self.host)))?;
+        for a in addrs {
+            let tcp = match TcpStream::connect_timeout(&a, Duration::from_secs(8)) {
+                Ok(t) => t,
+                Err(e) => {
+                    let hint = "Is sharing turned on there, and allowed by its firewall?";
+                    last = io::Error::new(e.kind(), format!("{} does not answer on port {}. {hint}", self.host, self.port)).into();
+                    continue;
+                }
+            };
+            let mut w = Wire::connect(tcp, &self.key)?;
+            w.set_timeout(Duration::from_secs(60))?;
+            w.put(&Request::Hello { session: self.session.clone() })?;
+            w.flush()?;
+            let Reply::Hello { name } = w.reply()?.ok()? else { return Err(odd()) };
+            return Ok((w, name));
+        }
+        Err(last)
+    }
+
+    fn take(&self) -> Result<Wire> {
+        let mut idle = self.idle.lock().unwrap();
+        idle.retain(|(_, since)| since.elapsed() < FRESH);
+        if let Some((w, _)) = idle.pop() {
+            return Ok(w);
+        }
+        drop(idle);
+        Ok(self.dial()?.0)
+    }
+
+    /// Use a connection. After an error, all idle ones are suspect as well: usually the other
+    /// computer was restarted, and trying them one by one would only repeat the error.
+    fn with<T>(&self, f: impl FnOnce(&mut Wire) -> Result<T>) -> Result<T> {
+        let mut w = self.take()?;
+        let r = f(&mut w);
+        match r {
+            Ok(_) => self.give_back(w),
+            Err(_) => self.idle.lock().unwrap().clear(),
+        }
+        r
+    }
+
+    fn give_back(&self, w: Wire) {
+        self.idle.lock().unwrap().push((w, Instant::now()));
+    }
+
+    /// Send a request and wait for the answer. Connections are only reused after a clean exchange.
+    fn ask(&self, r: &Request) -> Result<Reply> {
+        let exchange = |w: &mut Wire| {
+            w.put(r)?;
+            w.flush()?;
+            w.reply()
+        };
+        self.with(exchange)?.ok()
+    }
+
+    fn done(&self, r: &Request) -> Result<()> {
+        match self.ask(r)? {
+            Reply::Done => Ok(()),
+            _ => Err(odd()),
+        }
+    }
+}
+
+fn odd() -> anyhow::Error {
+    err(ErrorKind::InvalidData, "The other computer gave an unexpected answer")
+}
+
+impl Link {
+    pub fn connect(host: &str, port: u16, code: &str) -> Result<Self> {
+        let pool = Pool {
+            host: host.into(),
+            port,
+            key: key(code)?,
+            session: new_code(),
+            idle: Default::default(),
+            names: local::Local::new(None),
+        };
+        let (w, _) = pool.dial()?;
+        pool.give_back(w);
+        Ok(Self(Arc::new(pool)))
+    }
+}
+
+impl Backend for Link {
+    fn id(&self) -> String {
+        format!("zipline:{}:{}", self.0.host.to_lowercase(), self.0.port)
+    }
+
+    fn home(&self) -> String {
+        "/".into()
+    }
+
+    fn caps(&self, _: &str) -> Caps {
+        Caps { ranged_read: true, parallel_write: true, part_size: 16 << 20, workers: 12, keeps_mtime: true, ignores_case: true }
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+        match self.0.ask(&Request::List(dir.into()))? {
+            Reply::Entries(l) => Ok(l),
+            _ => Err(odd()),
+        }
+    }
+
+    fn stat(&self, path: &str) -> Result<Entry> {
+        match self.0.ask(&Request::Stat(path.into()))? {
+            Reply::Entries(mut l) if l.len() == 1 => Ok(l.remove(0)),
+            _ => Err(odd()),
+        }
+    }
+
+    fn parent(&self, path: &str) -> Option<String> {
+        unix_parent(path)
+    }
+
+    fn join(&self, dir: &str, name: &str) -> String {
+        unix_join(dir, name)
+    }
+
+    /// The other side is a Windows computer as well.
+    fn clean_name(&self, name: &str) -> String {
+        self.0.names.clean_name(name)
+    }
+
+    fn mkdir(&self, path: &str) -> Result<()> {
+        self.0.done(&Request::Mkdir(path.into()))
+    }
+
+    fn remove_file(&self, path: &str) -> Result<()> {
+        self.0.done(&Request::RemoveFile(path.into()))
+    }
+
+    fn remove_empty_dir(&self, path: &str) -> Result<()> {
+        self.0.done(&Request::RemoveDir(path.into()))
+    }
+
+    fn open_read(&self, path: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>> {
+        let mut w = self.0.take()?;
+        let sent = w.put(&Request::Read { path: path.into(), offset, len }).and_then(|_| Ok(w.flush()?)).and_then(|_| w.reply());
+        let reply = sent.inspect_err(|_| self.0.idle.lock().unwrap().clear())?;
+        if let Err(e) = reply.ok() {
+            self.0.give_back(w);
+            return Err(e);
+        }
+        Ok(Box::new(Download { pool: self.0.clone(), blocks: Some(Blocks::new(w)), left: len }))
+    }
+
+    fn create(&self, path: &str, meta: &Entry, parts: usize, replace: bool) -> Result<Box<dyn Upload>> {
+        let up = LinkUpload { pool: self.0.clone(), path: path.into(), size: meta.size, unknown: meta.size_unknown, mtime: meta.mtime, replace, parts, id: Mutex::new(0) };
+        up.begin()?;
+        Ok(Box::new(up))
+    }
+
+    fn bundles(&self) -> bool {
+        true
+    }
+
+    fn get_many(&self, paths: &[String]) -> Result<Vec<Result<Vec<u8>>>> {
+        self.0.with(|w| {
+            w.put(&Request::Get(paths.to_vec()))?;
+            w.flush()?;
+            let Reply::Files(sizes) = w.reply()?.ok()? else { return Err(odd()) };
+            if sizes.len() != paths.len() || sizes.iter().flatten().try_fold(0u64, |a, n| a.checked_add(*n)).is_none_or(|t| t > BUNDLE_BYTES) {
+                return Err(odd());
+            }
+            let mut out = vec![];
+            for s in sizes {
+                out.push(match s {
+                    Ok(n) => {
+                        let mut b = vec![0; n as usize];
+                        w.read_exact(&mut b)?;
+                        Ok(b)
+                    }
+                    Err(e) => Err(anyhow::Error::msg(e)),
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn put_many(&self, files: &[NewContents], check: bool) -> Result<Vec<Result<()>>> {
+        self.0.with(|w| {
+            let list = files.iter().map(|f| NewFile { path: f.path.into(), size: f.data.len() as u64, mtime: f.mtime, unknown: false, replace: f.replace }).collect();
+            w.put(&Request::Put { files: list, check })?;
+            for f in files {
+                w.write_all(f.data)?;
+            }
+            w.flush()?;
+            let Reply::Stored(r) = w.reply()?.ok()? else { return Err(odd()) };
+            if r.len() != files.len() {
+                return Err(odd());
+            }
+            Ok(r.into_iter().map(|e| e.map_or(Ok(()), |e| Err(anyhow::Error::msg(e)))).collect())
+        })
+    }
+
+    fn hash_range(&self, path: &str, offset: u64, len: u64) -> Option<Result<blake3::Hash>> {
+        Some(self.0.ask(&Request::Hash { path: path.into(), offset, len }).and_then(|r| match r {
+            Reply::Hash(h) => parse_hash(&h),
+            _ => Err(odd()),
+        }))
+    }
+}
+
+struct Download {
+    pool: Arc<Pool>,
+    /// `None` once everything has arrived and the connection went back to the pool.
+    blocks: Option<Blocks<Wire>>,
+    left: u64,
+}
+
+impl Read for Download {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(b) = &mut self.blocks else { return Ok(0) };
+        let most = buf.len().min(self.left.min(usize::MAX as u64) as usize);
+        let n = b.read(&mut buf[..most])?;
+        self.left -= n as u64;
+        // Callers that know the length stop there, so fetch the end mark right away.
+        if self.left == 0 && !b.done() && b.read(&mut [0])? > 0 {
+            return Err(io::Error::new(ErrorKind::InvalidData, "The other computer sent more than was asked for"));
+        }
+        if b.done() {
+            self.pool.give_back(self.blocks.take().unwrap().into_wire());
+        }
+        Ok(n)
+    }
+}
+
+struct LinkUpload {
+    pool: Arc<Pool>,
+    path: String,
+    size: u64,
+    unknown: bool,
+    mtime: Option<i64>,
+    replace: bool,
+    parts: usize,
+    id: Mutex<u64>,
+}
+
+impl LinkUpload {
+    fn begin(&self) -> Result<()> {
+        let file = NewFile { path: self.path.clone(), size: self.size, mtime: self.mtime, unknown: self.unknown, replace: self.replace };
+        match self.pool.ask(&Request::Begin { file, parts: self.parts })? {
+            Reply::Upload(id) => *self.id.lock().unwrap() = id,
+            _ => return Err(odd()),
+        }
+        Ok(())
+    }
+
+    fn id(&self) -> u64 {
+        *self.id.lock().unwrap()
+    }
+
+    /// The other computer forgets uploads when all connections are lost. Finished parts are still
+    /// on its disk, so picking the upload up again continues where it was.
+    fn renew<T>(&self, r: Result<T>) -> Result<T> {
+        if r.as_ref().is_err_and(|e| e.to_string() == NO_UPLOAD) {
+            self.begin()?;
+        }
+        r
+    }
+}
+
+impl Upload for LinkUpload {
+    fn write_part(&self, index: usize, offset: u64, len: u64, src: &mut dyn Read) -> Result<()> {
+        let (sent, reply) = self.pool.with(|w| {
+            w.put(&Request::Part { upload: self.id(), index, offset, len })?;
+            let sent = w.put_blocks(&mut src.take(len))?;
+            w.flush()?;
+            Ok((sent, w.reply()?))
+        })?;
+        sent?;
+        self.renew(reply.ok())?;
+        Ok(())
+    }
+
+    fn have(&self, index: usize, offset: u64, len: u64) -> Option<blake3::Hash> {
+        match self.pool.ask(&Request::Have { upload: self.id(), index, offset, len }) {
+            Ok(Reply::Part(Some(h))) => parse_hash(&h).ok(),
+            _ => None,
+        }
+    }
+
+    fn finish(&self) -> Result<()> {
+        let mut r = self.renew(self.pool.done(&Request::Finish(self.id())));
+        if r.as_ref().is_err_and(|e| e.to_string() == NO_UPLOAD) {
+            r = self.pool.done(&Request::Finish(self.id()));
+        }
+        r
+    }
+
+    fn abort(&self) {
+        let _ = self.pool.done(&Request::Stop { upload: self.id(), keep: false });
+    }
+
+    fn suspend(&self) {
+        let _ = self.pool.done(&Request::Stop { upload: self.id(), keep: true });
+    }
+}
