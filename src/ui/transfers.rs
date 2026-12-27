@@ -13,6 +13,8 @@ pub struct Card {
     pub open: bool,
     /// The end of the job has been handled (folders refreshed, taskbar flashed).
     pub settled: bool,
+    /// Folders with other contents afterwards, as store and path.
+    pub touched: Vec<(String, String)>,
 }
 
 fn count(n: u64, one: &str, many: &str) -> String {
@@ -82,7 +84,7 @@ fn speed_graph(ui: &mut Ui, j: &Job) {
 }
 
 /// Returns `false` once the card should disappear.
-fn card_ui(ui: &mut Ui, card_state: &mut Card, retry: &mut Vec<Arc<Job>>) -> bool {
+fn card_ui(ui: &mut Ui, card_state: &mut Card, retry: &mut Vec<Card>) -> bool {
     let c = colors(ui);
     let mut keep = true;
     let j = card_state.job.clone();
@@ -105,7 +107,7 @@ fn card_ui(ui: &mut Ui, card_state: &mut Card, retry: &mut Vec<Arc<Job>>) -> boo
                         keep = false;
                     }
                     if failed > 0 && ui.button("Retry failed").clicked() {
-                        retry.push(j.retry_failed());
+                        retry.push(Card { job: j.retry_failed(), open: false, settled: false, touched: card_state.touched.clone() });
                         keep = false;
                     }
                 } else {
@@ -172,6 +174,9 @@ pub fn ui(ui: &mut Ui, cards: &mut Vec<Card>) {
     ui.set_min_height(ui.available_height());
     ui.horizontal(|ui| {
         ui.label(bold("Transfers").size(15.0));
+        if cards.is_empty() {
+            ui.weak("Nothing is being copied. Select files, press Copy, open another folder and press Paste.");
+        }
         if cards.iter().any(|c| c.job.is_finished()) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(Button::new(RichText::new("Clear finished").color(c.muted)).frame(false)).clicked() {
@@ -181,7 +186,6 @@ pub fn ui(ui: &mut Ui, cards: &mut Vec<Card>) {
         }
     });
     if cards.is_empty() {
-        ui.weak("Select files on the left, open a folder on the right, then press Copy.");
         return;
     }
     let mut retry = vec![];
@@ -192,7 +196,7 @@ pub fn ui(ui: &mut Ui, cards: &mut Vec<Card>) {
             if keep { i += 1 } else { drop(cards.remove(i)) }
         }
     });
-    for job in retry {
-        cards.insert(0, Card { job, open: false, settled: false });
+    for card in retry {
+        cards.insert(0, card);
     }
 }

@@ -1,91 +1,256 @@
 //! The desktop interface.
 
+mod address;
+mod clipboard;
 mod dialogs;
-mod pane;
+mod files;
+mod places;
+#[cfg(test)]
+mod tests;
 pub mod theme;
 mod transfers;
 
-use dialogs::{Answer, ConnectionForm, Dialog, Sharing};
+use address::AddressBar;
+use clipboard::Clipboard;
+use dialogs::{Answer, ConnectionForm, Dialog, Dropped, Sharing};
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
-use pane::{Failed, Listing, Pane};
+use files::{FileList, Sort, count};
+use zipline::link::discover::Finder;
+use places::{Nearby, Place, kind_icon};
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 use theme::*;
 use transfers::Card;
-use zipline::backend::{Store, local::Local, sftp};
-use zipline::engine::{Conflict, Job};
-use zipline::fmt_bytes;
+use zipline::backend::{Entry, Store, is_permanent, local::Local, sftp};
+use zipline::engine::{self, Conflict};
 use zipline::link::{self, server::{Server, own_address}};
 use zipline::profile::{self, Kind, Profile, Settings};
+use zipline::search::Search;
 
 pub enum Action {
-    ThisPc(usize),
-    /// Connect, with a password that was just typed or the saved one.
-    Connect(usize, Profile, Option<String>),
-    Edit(usize, Profile),
-    Open(usize, String),
+    /// A folder of this computer. Empty is the list of drives.
+    Local(String),
+    /// A folder in the place that is open.
+    Open(String),
+    OpenFile,
+    /// Show where a search result is.
+    Location(String),
     /// Something typed into the address bar.
-    Go(usize, String),
-    NewFolder(usize),
+    Go(String),
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    /// Connect, with a password that was just typed or the saved one.
+    Connect(Profile, Option<String>),
+    Edit(Profile),
+    Remove(String),
+    NewFolder,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste,
+    ClearClipboard,
+    StopSearch,
+}
+
+/// A folder that was open, for going back to it.
+#[derive(Clone)]
+struct Location {
+    /// `None` is this computer.
+    conn: Option<Profile>,
+    dir: String,
+    /// How far the list was scrolled.
+    offset: f32,
+}
+
+impl Location {
+    fn is_same(&self, other: &Location) -> bool {
+        self.dir == other.dir && self.conn.as_ref().map(|c| &c.id) == other.conn.as_ref().map(|c| &c.id)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    New,
+    /// Back or forward to an entry of the history.
+    History(usize),
+    /// The same folder again.
+    Refresh,
+}
+
+/// Result of listing a folder in the background.
+struct Listing {
+    store: Store,
+    conn: Option<Profile>,
+    dir: String,
+    entries: Vec<Entry>,
+    /// The connection has just been made, as opposed to used again.
+    fresh: bool,
+    step: Step,
+}
+
+struct Failed {
+    error: anyhow::Error,
+    /// Set if connecting failed, as opposed to opening a folder.
+    conn: Option<(Profile, String)>,
+}
+
+enum Change {
+    /// Add a connection, or replace the one with the same id.
+    Put(Profile),
+    Remove(String),
+}
+
+struct Results {
+    search: Search,
+    list: FileList,
 }
 
 /// Name of the saved code for sharing this computer.
 const SHARE: &str = "share";
+/// Searching starts when nothing was typed for this long.
+const PAUSE: Duration = Duration::from_millis(250);
 
 pub struct App {
     ctx: Context,
     settings: Settings,
-    panes: [Pane; 2],
-    /// Open connections by profile id, shared by both sides.
+
+    /// The open folder. There is no store until the first one has loaded.
+    store: Option<Store>,
+    conn: Option<Profile>,
+    dir: String,
+    files: FileList,
+    error: Option<String>,
+    loading: Option<Receiver<Result<Listing, Failed>>>,
+    /// Another folder is being opened, as opposed to the same one again.
+    opening: bool,
+    /// Paths to select once the folder has loaded.
+    select_next: Vec<String>,
+    history: Vec<Location>,
+    position: usize,
+
+    address: AddressBar,
+    query: String,
+    typed_at: Option<Instant>,
+    results: Option<Results>,
+
+    clipboard: Option<Clipboard>,
+    /// Ctrl+V has been handled when it was pressed, so letting go of it means nothing.
+    pasted: bool,
+
+    quick: Vec<Place>,
+    drives: Vec<Entry>,
+    new_drives: Option<Receiver<Vec<Entry>>>,
+    /// Computers that share a folder on the local network.
+    nearby: Vec<Nearby>,
+    /// Searches for them. Tests do without.
+    finder: Option<Finder>,
+    /// When the saved connections were last read.
+    looked: Instant,
+
+    /// Open connections by profile id.
     stores: HashMap<String, Store>,
     passwords: HashMap<String, String>,
     cards: Vec<Card>,
     dialog: Option<Dialog>,
-    problem: Option<String>,
+    /// Something to tell, and whether it is a problem.
+    notice: Option<(String, bool)>,
     /// Set while a folder is shared, together with its code.
     server: Option<(Server, String)>,
+    /// The folders that `server` really shares.
+    shared: Vec<String>,
     quitting: bool,
+}
+
+fn search_id() -> Id {
+    Id::unique("search")
 }
 
 impl App {
     pub fn new(ctx: Context) -> Self {
-        let settings = Settings::load();
+        let mut app = Self::with_settings(ctx.clone(), Settings::load());
+        app.finder = Some(Finder::start(move || ctx.request_repaint()));
+        app
+    }
+
+    fn with_settings(ctx: Context, mut settings: Settings) -> Self {
+        // Moving is decided by Cut and Paste now. Earlier versions had a switch for it.
+        settings.options.move_files = false;
+        let last = settings.folders[0].clone();
+        // Network folders can take long to answer when the server is off, so do not start there.
+        let ok = !last.is_empty() && !last.starts_with(r"\\") && std::path::Path::new(&last).is_dir();
+        let dir = if ok { last } else { places::home() };
         let mut app = Self {
             ctx,
-            panes: [Pane::new(0), Pane::new(1)],
+            store: None,
+            conn: None,
+            dir: String::new(),
+            files: FileList::new(vec![], (Sort::Name, true), settings.show_hidden, false),
+            error: None,
+            loading: None,
+            opening: false,
+            select_next: vec![],
+            history: vec![],
+            position: 0,
+            address: AddressBar::default(),
+            query: String::new(),
+            typed_at: None,
+            results: None,
+            clipboard: None,
+            pasted: false,
+            quick: places::quick_places(),
+            drives: vec![],
+            new_drives: None,
+            nearby: vec![],
+            finder: None,
+            looked: Instant::now(),
             stores: HashMap::new(),
             passwords: HashMap::new(),
             cards: vec![],
             dialog: None,
-            problem: None,
+            notice: None,
             server: None,
+            shared: vec![],
             quitting: false,
             settings,
         };
-        for side in 0..2 {
-            let last = app.settings.folders[side].clone();
-            // Network folders can take long to answer when the server is off, so do not start there.
-            let ok = !last.is_empty() && !last.starts_with(r"\\") && std::path::Path::new(&last).is_dir();
-            let local = Local::new(None);
-            let dir = if ok { last } else { zipline::backend::Backend::home(&local) };
-            app.load(side, Arc::new(local), None, dir);
-        }
+        app.find_drives();
+        app.load(Arc::new(Local::new(None)), None, dir, Step::New);
         app
     }
 
-    /// List a folder in the background.
-    fn load(&mut self, side: usize, store: Store, conn: Option<Profile>, dir: String) {
+    /// Look for drives in the background, since a sleeping or missing one can take a while.
+    fn find_drives(&mut self) {
         let (tx, rx) = channel();
-        self.panes[side].loading = Some(rx);
-        self.panes[side].error = None;
+        self.new_drives = Some(rx);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let r = match store.list(&dir) {
-                Ok(entries) => Ok(Listing { store, conn, dir, entries, fresh: false }),
+            let _ = tx.send(zipline::backend::Backend::list(&Local::new(None), "").unwrap_or_default());
+            ctx.request_repaint();
+        });
+    }
+
+    /// List a folder in the background.
+    fn load(&mut self, store: Store, conn: Option<Profile>, dir: String, step: Step) {
+        let (tx, rx) = channel();
+        self.loading = Some(rx);
+        self.opening = step != Step::Refresh;
+        self.error = None;
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            // An idle connection may have been closed by the server. The second try makes a new one.
+            let listed = match store.list(&dir) {
+                Err(e) if conn.is_some() && !is_permanent(&e) => store.list(&dir),
+                r => r,
+            };
+            let r = match listed {
+                Ok(entries) => Ok(Listing { store, conn, dir, entries, fresh: false, step }),
                 Err(error) => Err(Failed { error, conn: None }),
             };
             let _ = tx.send(r);
@@ -93,170 +258,431 @@ impl App {
         });
     }
 
-    fn connect(&mut self, side: usize, p: Profile, password: String) {
+    /// Connect and open `dir`, or the folder the server starts with.
+    fn connect(&mut self, p: Profile, password: String, dir: Option<String>, step: Step) {
         let (tx, rx) = channel();
-        self.panes[side].loading = Some(rx);
-        self.panes[side].error = None;
+        self.loading = Some(rx);
+        self.opening = true;
+        self.error = None;
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let r = p.connect(&password).and_then(|store| {
-                let dir = store.home();
+                let dir = dir.unwrap_or_else(|| store.home());
                 let entries = store.list(&dir)?;
-                Ok(Listing { store, conn: Some(p.clone()), dir, entries, fresh: true })
+                Ok(Listing { store, conn: Some(p.clone()), dir, entries, fresh: true, step })
             });
             let _ = tx.send(r.map_err(|error| Failed { error, conn: Some((p, password)) }));
             ctx.request_repaint();
         });
     }
 
-    fn receive(&mut self, side: usize) {
-        let Some(result) = self.panes[side].loading.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
-        self.panes[side].loading = None;
+    fn password(&self, id: &str) -> String {
+        self.passwords.get(id).cloned().or_else(|| profile::load_password(id)).unwrap_or_default()
+    }
+
+    /// Open a folder anywhere, with the connection that is there or a new one.
+    fn go(&mut self, conn: Option<Profile>, dir: Option<String>, step: Step) {
+        self.stop_search();
+        self.notice = None;
+        self.select_next.clear();
+        let Some(conn) = conn else { return self.load(Arc::new(Local::new(None)), None, dir.unwrap_or_default(), step) };
+        // It may have been edited since.
+        let conn = self.settings.connections.iter().find(|c| c.id == conn.id).cloned().unwrap_or(conn);
+        match self.stores.get(&conn.id).cloned() {
+            Some(store) => {
+                let dir = dir.unwrap_or_else(|| store.home());
+                self.load(store, Some(conn), dir, step);
+            }
+            None => {
+                let password = self.password(&conn.id);
+                self.connect(conn, password, dir, step);
+            }
+        }
+    }
+
+    fn receive(&mut self) {
+        if let Some(d) = self.new_drives.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.new_drives = None;
+            self.drives = d;
+        }
+        let Some(result) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.loading = None;
+        self.opening = false;
         match result {
             Ok(l) => {
-                match &l.conn {
-                    Some(c) if l.fresh => {
-                        self.stores.insert(c.id.clone(), l.store.clone());
-                        // The other side may still show this connection as it was before a change.
-                        let other = 1 - side;
-                        if self.panes[other].conn.as_ref().is_some_and(|o| o.id == c.id) {
-                            self.load(other, l.store.clone(), l.conn.clone(), l.dir.clone());
-                        }
+                if let Some(c) = l.conn.as_ref().filter(|_| l.fresh) {
+                    self.stores.insert(c.id.clone(), l.store.clone());
+                    // Copied items may still hold on to this connection as it was before a change.
+                    if let Some(clip) = self.clipboard.as_mut().filter(|clip| clip.conn.as_ref() == Some(&c.id) && clip.store.id() == l.store.id()) {
+                        clip.store = l.store.clone();
                     }
-                    Some(_) => {}
-                    None => self.settings.folders[side] = l.dir.clone(),
                 }
-                self.panes[side].show_listing(l);
+                if l.conn.is_none() {
+                    self.settings.folders[0] = l.dir.clone();
+                }
+                self.show_listing(l);
             }
             Err(Failed { error, conn: Some((profile, password)) }) => {
                 if let Some(host) = error.downcast_ref::<sftp::UnknownHost>() {
-                    self.dialog = Some(Dialog::Trust { host: host.clone(), side, profile, password });
+                    self.dialog = Some(Dialog::Trust { host: host.clone(), profile, password });
                 } else {
                     // Straight back to the form, since that is where most problems are fixed.
-                    let is_new = !self.settings.connections.iter().any(|c| c.id == profile.id);
-                    self.dialog = Some(Dialog::Connection(Box::new(ConnectionForm::new(side, profile, password, is_new, Some(format!("{error:#}"))))));
+                    self.edit_connection(profile, password, Some(format!("{error:#}")));
                 }
             }
             Err(Failed { error, conn: None }) => {
                 // The other PC has a new code now, so ask for it.
-                if let Some(p) = self.panes[side].conn.clone().filter(|p| p.kind == Kind::Zipline)
+                if let Some(p) = self.conn.clone().filter(|p| p.kind == Kind::Zipline)
                     && error.to_string().starts_with(link::WRONG_CODE)
                 {
                     self.stores.remove(&p.id);
-                    self.dialog = Some(Dialog::Connection(Box::new(ConnectionForm::new(side, p, String::new(), false, Some(format!("{error:#}"))))));
-                    return;
+                    return self.edit_connection(p, String::new(), Some(format!("{error:#}")));
                 }
                 let denied = error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied);
-                self.panes[side].error = Some(if denied { "You do not have permission to open this folder".into() } else { format!("{error:#}") });
-                self.panes[side].address = self.panes[side].dir.clone();
-                self.panes[side].select_next.clear();
+                self.error = Some(if denied { "You do not have permission to open this folder".into() } else { format!("{error:#}") });
+                self.select_next.clear();
             }
+        }
+    }
+
+    fn show_listing(&mut self, l: Listing) {
+        let here = Location { conn: l.conn.clone(), dir: l.dir.clone(), offset: 0.0 };
+        let before = Location { conn: self.conn.clone(), dir: self.dir.clone(), offset: self.files.offset };
+        let stays = self.store.is_some() && here.is_same(&before);
+        // After going up, the folder one came from is selected.
+        let came_up = before.conn.as_ref().map(|c| &c.id) == here.conn.as_ref().map(|c| &c.id) && l.store.parent(&before.dir).as_ref() == Some(&l.dir);
+        let mut offset = None;
+        match l.step {
+            Step::History(i) if self.history.get(i).is_some_and(|h| h.is_same(&here)) => {
+                offset = Some(self.history[i].offset);
+                self.position = i;
+            }
+            _ if stays => {}
+            _ => {
+                self.history.truncate(self.position + 1);
+                self.history.push(here);
+                self.position = self.history.len() - 1;
+            }
+        }
+        if l.dir.is_empty() && l.conn.is_none() {
+            self.drives = l.entries.clone();
+        }
+        self.store = Some(l.store);
+        self.conn = l.conn;
+        self.dir = l.dir;
+        self.error = None;
+        if stays {
+            self.files.refresh(l.entries);
+        } else {
+            self.files = FileList::new(l.entries, self.files.sort, self.settings.show_hidden, false);
+            // Something was typed into the search box while the folder was loading.
+            self.results = None;
+            if !self.query.trim().is_empty() {
+                self.typed_at = Some(Instant::now());
+            }
+        }
+        if !self.select_next.is_empty() {
+            self.files.select_paths(&std::mem::take(&mut self.select_next), true);
+        } else if came_up && !stays {
+            self.files.select_paths(&[before.dir], offset.is_none());
+        }
+        if let Some(y) = offset {
+            self.files.scroll_to(y);
+        }
+        // A web link has exactly one file, so there is nothing to choose.
+        if self.conn.as_ref().is_some_and(|c| c.kind == Kind::Http) {
+            self.files.select_all();
+        }
+    }
+
+    /// The list that is on screen.
+    fn list(&mut self) -> &mut FileList {
+        match &mut self.results {
+            Some(r) => &mut r.list,
+            None => &mut self.files,
+        }
+    }
+
+    fn place(&self) -> String {
+        self.conn.as_ref().map(|c| c.title()).unwrap_or("This PC".into())
+    }
+
+    fn parent(&self, dir: &str) -> Option<String> {
+        let store = self.store.as_ref()?;
+        // A Windows share ends at its own top, not at the drives of this computer.
+        let top = self.conn.is_some() && store.is_local() && dir.trim_end_matches('\\').eq_ignore_ascii_case(store.home().trim_end_matches('\\'));
+        store.parent(dir).filter(|_| !top)
+    }
+
+    /// Names and paths of all folders from the top to `dir`.
+    fn crumbs(&self) -> Vec<(String, String)> {
+        let mut v = vec![];
+        let mut at = Some(self.dir.clone());
+        while let Some(dir) = at {
+            at = self.parent(&dir).filter(|p| *p != dir);
+            let last = dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+            v.push((if at.is_none() || last.is_empty() { self.place() } else { last }, dir));
+        }
+        v.reverse();
+        v
+    }
+
+    fn folder_name(&self) -> String {
+        self.crumbs().pop().map(|c| c.0).unwrap_or_default()
+    }
+
+    /// Why nothing can be put into the open folder, if that is so.
+    fn no_target(&self) -> Option<&'static str> {
+        if self.opening || self.store.is_none() {
+            Some("The folder is still being opened. Try again in a moment.")
+        } else if self.results.is_some() {
+            Some("These are search results. Close the search or open a folder first.")
+        } else if self.conn.as_ref().is_some_and(|c| c.kind == Kind::Http) {
+            Some("Files can only be copied from a web link, not to it. Open a folder first.")
+        } else if self.conn.is_none() && self.dir.is_empty() && cfg!(windows) {
+            Some("Open a drive or a folder first. Files cannot be put next to the drives.")
+        } else {
+            None
+        }
+    }
+
+    fn edit_connection(&mut self, p: Profile, password: String, error: Option<String>) {
+        let is_new = !self.settings.connections.iter().any(|c| c.id == p.id);
+        self.dialog = Some(Dialog::Connection(Box::new(ConnectionForm::new(p, password, is_new, error))));
+    }
+
+    fn refresh(&mut self) {
+        if let Some(store) = self.store.clone() {
+            self.load(store, self.conn.clone(), self.dir.clone(), Step::Refresh);
         }
     }
 
     fn act(&mut self, a: Action) {
         match a {
-            Action::ThisPc(side) => self.load(side, Arc::new(Local::new(None)), None, String::new()),
-            Action::Connect(side, p, typed) => {
-                if let (Some(store), None) = (self.stores.get(&p.id), &typed) {
-                    let store = store.clone();
-                    let dir = store.home();
-                    return self.load(side, store, Some(p), dir);
-                }
-                let password = typed.or_else(|| self.passwords.get(&p.id).cloned()).or_else(|| profile::load_password(&p.id)).unwrap_or_default();
-                self.connect(side, p, password);
-            }
-            Action::Edit(side, p) => {
-                let is_new = !self.settings.connections.iter().any(|c| c.id == p.id);
-                let password = self.passwords.get(&p.id).cloned().or_else(|| profile::load_password(&p.id)).unwrap_or_default();
-                self.dialog = Some(Dialog::Connection(Box::new(ConnectionForm::new(side, p, password, is_new, None))));
-            }
-            Action::Open(side, dir) => {
-                if let Some(store) = self.panes[side].store.clone() {
-                    let conn = self.panes[side].conn.clone();
-                    self.load(side, store, conn, dir);
+            Action::Local(dir) => self.go(None, Some(dir), Step::New),
+            Action::Open(dir) => {
+                if let Some(store) = self.store.clone() {
+                    self.stop_search();
+                    self.notice = None;
+                    self.select_next.clear();
+                    self.load(store, self.conn.clone(), dir, Step::New);
                 }
             }
-            Action::Go(side, text) => {
+            Action::OpenFile => self.notice = Some(("Zipline copies files but does not open them. Press Copy, then paste it where you need it.".into(), false)),
+            Action::Location(path) => {
+                if let Some(dir) = self.store.as_ref().and_then(|s| s.parent(&path)) {
+                    self.act(Action::Open(dir));
+                    self.select_next = vec![path];
+                }
+            }
+            Action::Go(text) => {
                 let lower = text.to_ascii_lowercase();
+                // A folder of this computer, typed while a server is open.
+                let here = self.conn.is_none();
+                let is_drive = cfg!(windows) && !self.store.as_ref().is_some_and(|s| s.is_local()) && matches!(text.as_bytes(), [d, b':', ..] if d.is_ascii_alphabetic());
                 if lower.starts_with("http://") || lower.starts_with("https://") {
                     let p = Profile { kind: Kind::Http, host: text, ..Default::default() };
-                    self.connect(side, p, String::new());
-                } else if self.panes[side].conn.is_none() {
+                    self.go(Some(p), None, Step::New);
+                } else if here || is_drive {
                     // `C:` alone would mean the current folder of that drive.
                     let dir = if text.len() == 2 && text.ends_with(':') { format!("{text}\\") } else { text.trim_matches('"').to_string() };
                     let dir = if dir.is_empty() { dir } else { std::path::absolute(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or(dir) };
-                    self.act(Action::Open(side, dir));
+                    self.act(Action::Local(dir));
                 } else {
-                    self.act(Action::Open(side, if text.is_empty() { "/".into() } else { text }));
+                    self.act(Action::Open(if text.is_empty() { "/".into() } else { text }));
                 }
             }
-            Action::NewFolder(side) => self.dialog = Some(Dialog::NewFolder { side, name: String::new() }),
+            Action::Back if self.results.is_some() => self.stop_search(),
+            Action::Back if self.position > 0 => self.step_to(self.position - 1),
+            Action::Forward if self.position + 1 < self.history.len() => self.step_to(self.position + 1),
+            Action::Back | Action::Forward => {}
+            Action::Up => {
+                if let Some(dir) = self.parent(&self.dir) {
+                    self.act(Action::Open(dir));
+                }
+            }
+            Action::Refresh => {
+                self.find_drives();
+                if self.results.is_some() {
+                    self.start_search();
+                }
+                if !self.opening {
+                    self.refresh();
+                }
+            }
+            Action::Connect(p, None) => self.go(Some(p), None, Step::New),
+            Action::Connect(p, Some(password)) => {
+                self.stop_search();
+                self.connect(p, password, None, Step::New);
+            }
+            Action::Edit(p) => {
+                let password = self.password(&p.id);
+                self.edit_connection(p, password, None);
+            }
+            Action::Remove(id) => self.answer(Answer::Delete(id)),
+            Action::NewFolder => match self.no_target() {
+                Some(why) => self.notice = Some((why.into(), false)),
+                None => self.dialog = Some(Dialog::NewFolder { name: String::new() }),
+            },
+            Action::SelectAll => self.list().select_all(),
+            Action::Copy => self.take(false),
+            Action::Cut => self.take(true),
+            Action::Paste => self.paste(),
+            Action::ClearClipboard => self.clipboard = None,
+            Action::StopSearch => self.stop_search(),
         }
     }
 
-    fn answer(&mut self, a: Answer) {
-        if !matches!(a, Answer::Open) {
-            self.dialog = None;
+    fn step_to(&mut self, i: usize) {
+        if let Some(h) = self.history.get_mut(self.position) {
+            h.offset = self.files.offset;
         }
+        let to = self.history[i].clone();
+        self.go(to.conn, Some(to.dir), Step::History(i));
+    }
+
+    /// Remember the selected items for pasting.
+    fn take(&mut self, cut: bool) {
+        let items = self.list().chosen();
+        let Some(store) = self.store.clone() else { return };
+        if items.is_empty() {
+            self.notice = Some(("Select files or folders first. Hold Ctrl or Shift to select several.".into(), false));
+            return;
+        }
+        if cut && self.conn.as_ref().is_some_and(|c| c.kind == Kind::Http) {
+            self.notice = Some(("A file behind a web link cannot be moved. Use Copy instead.".into(), false));
+            return;
+        }
+        if cut && self.conn.is_none() && self.dir.is_empty() && self.results.is_none() && cfg!(windows) {
+            self.notice = Some(("Drives cannot be moved. Use Copy instead.".into(), false));
+            return;
+        }
+        // Ctrl+V only reaches this window while there is text on the clipboard of the system.
+        let paths: Vec<&str> = items.iter().take(1000).map(|e| e.path.as_str()).collect();
+        self.ctx.copy_text(paths.join("\r\n"));
+        self.notice = None;
+        self.clipboard = Some(Clipboard { store, items, cut, place: self.place(), conn: self.conn.as_ref().map(|c| c.id.clone()) });
+    }
+
+    fn paste(&mut self) {
+        let Some(clip) = &self.clipboard else {
+            self.notice = Some(("Nothing to paste yet. Select files here in Zipline and press Copy, then open the folder where they should go.".into(), false));
+            return;
+        };
+        if let Some(why) = self.no_target() {
+            self.notice = Some((why.into(), false));
+            return;
+        }
+        let (src, items, cut) = (clip.store.clone(), clip.items.clone(), clip.cut);
+        let Some(dst) = self.store.clone() else { return };
+        if self.start(src, items, dst, self.dir.clone(), cut) && cut {
+            self.clipboard = None;
+        }
+    }
+
+    /// Start a transfer. Returns whether that worked.
+    fn start(&mut self, src: Store, items: Vec<Entry>, dst: Store, dir: String, cut: bool) -> bool {
+        if self.quitting {
+            return false;
+        }
+        let touched = clipboard::touched(&src, &items, &dst, &dir, cut);
+        match clipboard::paste(&src, items, &dst, &dir, cut, self.files.names(), self.settings.options) {
+            Ok(jobs) => {
+                self.notice = None;
+                for job in jobs {
+                    self.cards.insert(0, Card { job, open: false, settled: false, touched: touched.clone() });
+                }
+                self.save();
+                true
+            }
+            Err(e) => {
+                self.notice = Some((format!("{e:#}"), true));
+                false
+            }
+        }
+    }
+
+    fn start_search(&mut self) {
+        self.typed_at = None;
+        let Some(store) = self.store.clone().filter(|_| !self.query.trim().is_empty()) else { return };
+        let ctx = self.ctx.clone();
+        let search = Search::start(store, self.dir.clone(), &self.query, self.settings.show_hidden, move || ctx.request_repaint());
+        let sort = self.results.as_ref().map_or((Sort::Name, true), |r| r.list.sort);
+        self.results = Some(Results { search, list: FileList::new(vec![], sort, self.settings.show_hidden, true) });
+    }
+
+    fn stop_search(&mut self) {
+        self.query.clear();
+        self.typed_at = None;
+        self.results = None;
+    }
+
+    fn answer(&mut self, a: Answer) {
+        let dialog = if matches!(a, Answer::Open) { None } else { self.dialog.take() };
         match a {
             Answer::Open | Answer::Close => {}
-            Answer::Connect { side, profile: p, password, remember } => {
+            Answer::Connect { profile: p, password, remember } => {
                 self.stores.remove(&p.id);
                 self.passwords.insert(p.id.clone(), password.clone());
                 if remember && !password.is_empty() {
                     if let Err(e) = profile::save_password(&p.id, &p.user, &password) {
-                        self.problem = Some(format!("The password could not be saved: {e:#}"));
+                        self.notice = Some((format!("The password could not be saved: {e:#}"), true));
                     }
                 } else {
                     profile::delete_password(&p.id);
                 }
-                self.change_connections(|all| match all.iter_mut().find(|c| c.id == p.id) {
-                    Some(c) => *c = p.clone(),
-                    None => all.push(p.clone()),
-                });
-                self.act(Action::Connect(side, p, Some(password)));
+                self.change_connections(Change::Put(p.clone()));
+                self.act(Action::Connect(p, Some(password)));
             }
             Answer::Delete(id) => {
-                self.change_connections(|all| all.retain(|c| c.id != id));
+                self.change_connections(Change::Remove(id.clone()));
                 self.stores.remove(&id);
                 self.passwords.remove(&id);
                 profile::delete_password(&id);
-                self.save();
-                for side in 0..2 {
-                    if self.panes[side].conn.as_ref().is_some_and(|c| c.id == id) {
-                        self.act(Action::ThisPc(side));
-                    }
+                let gone = |h: &Location| h.conn.as_ref().is_some_and(|c| c.id == id);
+                let before = self.history.iter().take(self.position).filter(|h| gone(h)).count();
+                self.history.retain(|h| !gone(h));
+                self.position = (self.position - before).min(self.history.len().saturating_sub(1));
+                if self.conn.as_ref().is_some_and(|c| c.id == id) {
+                    self.act(Action::Local(String::new()));
                 }
             }
-            Answer::Trust(host, side, p, password) => match sftp::trust_host(&host) {
-                Ok(()) => self.act(Action::Connect(side, p, Some(password))),
-                Err(e) => self.problem = Some(format!("The server could not be remembered: {e:#}")),
+            Answer::Trust(host, p, password) => match sftp::trust_host(&host) {
+                Ok(()) => self.act(Action::Connect(p, Some(password))),
+                Err(e) => self.notice = Some((format!("The server could not be remembered: {e:#}"), true)),
             },
-            Answer::CreateFolder(side, name) => {
-                let pane = &mut self.panes[side];
-                if let Some(store) = pane.store.clone() {
-                    let path = store.join(&pane.dir, &store.clean_name(&name));
+            Answer::CreateFolder(name) => {
+                if let Some(store) = self.store.clone().filter(|_| !self.opening) {
+                    let path = store.join(&self.dir, &store.clean_name(&name));
                     let (tx, rx) = channel();
-                    pane.loading = Some(rx);
-                    pane.select_next = vec![path.clone()];
-                    pane.selected.clear();
-                    let (ctx, dir, conn) = (self.ctx.clone(), pane.dir.clone(), pane.conn.clone());
+                    self.loading = Some(rx);
+                    self.select_next = vec![path.clone()];
+                    let (ctx, dir, conn) = (self.ctx.clone(), self.dir.clone(), self.conn.clone());
                     std::thread::spawn(move || {
                         let r = store.mkdir(&path).and_then(|_| store.list(&dir));
-                        let _ = tx.send(r.map(|entries| Listing { store, conn, dir, entries, fresh: false }).map_err(|error| Failed { error, conn: None }));
+                        let _ = tx.send(r.map(|entries| Listing { store, conn, dir, entries, fresh: false, step: Step::Refresh }).map_err(|error| Failed { error, conn: None }));
                         ctx.request_repaint();
                     });
                 }
             }
-            Answer::StartSharing { folder, writable } => {
+            Answer::CopyDropped => {
+                let Some(Dialog::Drop(d)) = dialog else { return };
+                let local: Store = Arc::new(Local::new(None));
+                match d.paths.iter().map(|p| engine::find(&*local, &p.to_string_lossy())).collect() {
+                    Ok(items) => {
+                        self.start(local, items, d.store, d.dir, false);
+                    }
+                    Err(e) => self.notice = Some((format!("The dropped files could not be read: {e:#}"), true)),
+                }
+            }
+            Answer::StartSharing { folders, writable } => {
                 let code = profile::load_password(SHARE).filter(|c| link::valid_code(c)).unwrap_or_else(link::new_code);
-                self.start_sharing(folder, writable, code);
+                self.start_sharing(folders, writable, code);
             }
             Answer::StopSharing => self.server = None,
             Answer::NewCode => {
                 self.server = None;
-                self.start_sharing(self.settings.share_folder.clone(), self.settings.share_writable, link::new_code());
+                self.start_sharing(self.share_folders(), self.settings.share_writable, link::new_code());
             }
             Answer::Quit => {
                 self.quitting = true;
@@ -265,176 +691,418 @@ impl App {
         }
     }
 
-    fn start_sharing(&mut self, folder: String, writable: bool, code: String) {
+    fn share_folders(&self) -> Vec<String> {
+        let s = &self.settings;
+        std::iter::once(&s.share_folder).chain(&s.share_more).filter(|f| !f.is_empty()).cloned().collect()
+    }
+
+    fn start_sharing(&mut self, folders: Vec<String>, writable: bool, code: String) {
         // For tests, and for computers with several networks.
         let bind = std::env::var("ZIPLINE_BIND").ok().and_then(|b| b.parse().ok()).unwrap_or(std::net::IpAddr::from([0, 0, 0, 0]));
         let mut error = None;
         // The code stays the same next time, so saved connections keep working. Saved before anything
         // can fail, so that a code that was replaced never comes back.
         if let Err(e) = profile::save_password(SHARE, "", &code) {
-            self.problem = Some(format!("The code could not be saved: {e:#}"));
+            self.notice = Some((format!("The code could not be saved: {e:#}"), true));
         }
-        match Server::start(folder.as_ref(), writable, &code, bind, link::PORT) {
+        let paths: Vec<_> = folders.iter().map(Into::into).collect();
+        match Server::start_many(&paths, writable, &code, bind, link::PORT) {
             Ok(s) => {
                 self.server = Some((s, code));
-                (self.settings.share_folder, self.settings.share_writable) = (folder.clone(), writable);
+                self.shared = folders.clone();
+                self.settings.share_writable = writable;
+                self.settings.share_folder = folders.first().cloned().unwrap_or_default();
+                self.settings.share_more = folders.iter().skip(1).cloned().collect();
                 self.save();
             }
             Err(e) => error = Some(format!("{e:#}")),
         }
-        self.dialog = Some(Dialog::Share { folder, writable, error });
+        self.dialog = Some(Dialog::Share { folders, writable, error });
     }
 
-    fn change_connections(&mut self, change: impl FnOnce(&mut Vec<Profile>)) {
-        match profile::change_connections(change) {
+    /// The only place that changes the list of saved connections, which zipline-cli uses too.
+    fn change_connections(&mut self, change: Change) {
+        let done = profile::change_connections(|list| match change {
+            Change::Put(p) => match list.iter_mut().find(|c| c.id == p.id) {
+                Some(c) => *c = p,
+                None => list.push(p),
+            },
+            Change::Remove(id) => list.retain(|c| c.id != id),
+        });
+        match done {
             Ok(all) => self.settings.connections = all,
-            Err(e) => self.problem = Some(format!("The connection could not be saved: {e:#}")),
+            Err(e) => self.notice = Some((format!("The connection could not be saved: {e:#}"), true)),
+        }
+    }
+
+    /// Show computers that came or went, and connections that zipline-cli has added or removed.
+    fn look_around(&mut self) {
+        let Some(f) = &self.finder else { return };
+        self.nearby = f.found().into_iter().map(|f| Nearby { name: f.name, address: f.address, port: f.port, windows: f.windows }).collect();
+        if self.looked.elapsed() > Duration::from_secs(1) {
+            self.looked = Instant::now();
+            if let Ok(all) = profile::load_connections() {
+                self.settings.connections = all;
+            }
         }
     }
 
     fn save(&mut self) {
         if let Err(e) = self.settings.save() {
-            self.problem = Some(format!("Settings could not be saved: {e:#}"));
+            self.notice = Some((format!("Settings could not be saved: {e:#}"), true));
         }
     }
 
-    fn start(&mut self) {
-        if self.quitting {
-            return;
-        }
-        let (Some(src), Some(dst)) = (self.panes[0].store.clone(), self.panes[1].store.clone()) else { return };
-        match Job::start(src, self.panes[0].chosen(), dst, self.panes[1].target(), self.settings.options) {
-            Ok(job) => {
-                self.problem = None;
-                self.cards.insert(0, Card { job, open: false, settled: false });
-                self.panes[0].selected.clear();
-                self.save();
-            }
-            Err(e) => self.problem = Some(format!("{e:#}")),
-        }
-    }
-
-    fn top_bar(&mut self, ui: &mut Ui) {
+    /// Where one is, how to get elsewhere, and the search box.
+    fn toolbar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
-            let c = colors(ui);
-            ui.label(RichText::new(icon::LIGHTNING).size(20.0).color(c.accent));
-            ui.label(bold("Zipline").size(18.0));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let mut nav = |ui: &mut Ui, ic, label, enabled, action| {
+                if icon_button(ui, ic, label, enabled) {
+                    actions.push(action);
+                }
+            };
+            nav(ui, icon::ARROW_LEFT, "Back", self.position > 0 || self.results.is_some(), Action::Back);
+            nav(ui, icon::ARROW_RIGHT, "Forward", self.position + 1 < self.history.len(), Action::Forward);
+            nav(ui, icon::ARROW_UP, "Up one folder", self.parent(&self.dir).is_some(), Action::Up);
+            nav(ui, icon::ARROW_CLOCKWISE, "Refresh", self.store.is_some(), Action::Refresh);
+            ui.add_space(4.0);
+
+            let search_width = (ui.available_width() * 0.3).clamp(190.0, 320.0);
+            let width = ui.available_width() - search_width - 12.0;
+            let crumbs = self.crumbs();
+            self.address.ui(ui, width, kind_icon(self.conn.as_ref().map(|c| c.kind)), &crumbs, self.conn.is_none(), actions);
+            ui.add_space(4.0);
+            self.search_box(ui, actions);
+        });
+    }
+
+    fn search_box(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let c = colors(ui);
+        let hint = format!("Search {}", self.folder_name());
+        let usable = self.store.is_some() && self.conn.as_ref().is_none_or(|c| c.kind != Kind::Http);
+        let used = !self.query.is_empty();
+        let margin = Margin { left: 30, right: if used { 30 } else { 8 }, top: 7, bottom: 7 };
+        let edit = TextEdit::singleline(&mut self.query).id(search_id()).hint_text(hint).desired_width(ui.available_width()).margin(margin);
+        let r = ui.add_enabled(usable, edit);
+        r.widget_info(|| address::named(&self.query, "Search"));
+        ui.painter().text(r.rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, icon::MAGNIFYING_GLASS, FontId::proportional(15.0), c.muted);
+        if used {
+            let at = Rect::from_center_size(r.rect.right_center() - vec2(16.0, 0.0), vec2(22.0, 22.0));
+            // Drawn over the text field, so it must not take part in the layout.
+            let x = ui.new_child(UiBuilder::new().max_rect(at)).put(at, Button::new(RichText::new(icon::X).size(13.0)).frame(false));
+            x.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close search"));
+            if x.on_hover_text("Close search").clicked() {
+                actions.push(Action::StopSearch);
+            }
+        }
+        if r.changed() {
+            if self.query.trim().is_empty() {
+                self.typed_at = None;
+                self.results = None;
+            } else {
+                self.typed_at = Some(Instant::now());
+            }
+        }
+        if r.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                actions.push(Action::StopSearch);
+            } else if ui.input(|i| i.key_pressed(Key::Enter)) && self.typed_at.is_some() {
+                self.start_search();
+            }
+        }
+        r.on_hover_text("Looks into all folders below this one. *.jpg finds all names with that ending.");
+    }
+
+    fn command_row(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let c = colors(ui);
+        let some = self.list().has_selection();
+        let target = self.no_target().is_none();
+        ui.horizontal(|ui| {
+            let mut command = |ui: &mut Ui, ic: &str, label: &str, enabled, hint: &str, action| {
+                let r = ui.add_enabled(enabled, Button::new(format!("{ic}  {label}")).frame_when_inactive(false));
+                r.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+                if r.on_hover_text(hint).clicked() {
+                    actions.push(action);
+                }
+            };
+            command(ui, icon::FOLDER_PLUS, "New folder", target, "Make a folder here", Action::NewFolder);
+            command(ui, icon::SCISSORS, "Cut", some, "Move the selected items: cut, open another folder, paste (Ctrl+X)", Action::Cut);
+            command(ui, icon::COPY, "Copy", some, "Copy the selected items: copy, open another folder, paste (Ctrl+C)", Action::Copy);
+            command(ui, icon::CLIPBOARD, "Paste", target && self.clipboard.is_some(), "Put the copied items into this folder (Ctrl+V)", Action::Paste);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let dark = ui.visuals().dark_mode;
                 let (ic, label) = if dark { (icon::SUN, "Use light colours") } else { (icon::MOON, "Use dark colours") };
                 if icon_button(ui, ic, label, true) {
                     ui.ctx().set_theme(if dark { ThemePreference::Light } else { ThemePreference::Dark });
                 }
-                if ui.checkbox(&mut self.settings.show_hidden, "Show hidden files").changed() {
-                    self.save();
-                }
+                self.options_menu(ui);
                 let share = match self.server {
                     Some(_) => RichText::new(format!("{}  Sharing is on", icon::BROADCAST)).color(c.accent),
                     None => RichText::new(format!("{}  Share this PC", icon::BROADCAST)),
                 };
                 if ui.button(share).clicked() {
-                    self.dialog = Some(Dialog::Share { folder: self.settings.share_folder.clone(), writable: self.settings.share_writable, error: None });
-                }
-                if icon_button(ui, icon::ARROWS_LEFT_RIGHT, "Swap the two sides", true) {
-                    self.panes.swap(0, 1);
-                    self.panes[0].side = 0;
-                    self.panes[1].side = 1;
-                    self.panes.iter_mut().for_each(|p| p.selected.clear());
-                    self.settings.folders.swap(0, 1);
+                    self.dialog = Some(Dialog::Share { folders: self.share_folders(), writable: self.settings.share_writable, error: None });
                 }
             });
         });
     }
 
-    fn action_bar(&mut self, ui: &mut Ui) {
+    fn options_menu(&mut self, ui: &mut Ui) {
         let c = colors(ui);
-        let items = self.panes[0].chosen();
-        let target = self.panes[1].target();
-        let to_folder = self.panes[1].store.is_some() && !(self.panes[1].conn.is_none() && target.is_empty());
-        let writable = self.panes[1].conn.as_ref().is_none_or(|c| c.kind != Kind::Http);
-        let ready = !items.is_empty() && to_folder && writable;
-        let o = &mut self.settings.options;
-        let verb = if o.move_files { "Move" } else { "Copy" };
-        let mut go = false;
-        ui.horizontal(|ui| {
-            let text = match items.len() {
-                0 => verb.to_string(),
-                1 => format!("{verb} 1 item  {}", icon::ARROW_RIGHT),
-                n => format!("{verb} {n} items  {}", icon::ARROW_RIGHT),
-            };
-            go = primary(ui, &text, ready, vec2(150.0, 38.0));
-            ui.add_space(6.0);
-            ui.checkbox(&mut o.move_files, "Delete originals (move)").on_hover_text("Each original is deleted after its copy has been checked");
-            ui.add_space(6.0);
-            let label = ui.label("If a file exists");
-            let combo = ComboBox::from_id_salt("conflict").width(140.0).selected_text(o.conflict.label()).show_ui(ui, |ui| {
-                for k in Conflict::ALL {
-                    ui.selectable_value(&mut o.conflict, k, k.label());
-                }
+        let mut hidden_changed = false;
+        let menu = containers::menu::MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        containers::menu::MenuButton::new(format!("{}  Options", icon::SLIDERS_HORIZONTAL)).config(menu).ui(ui, |ui| {
+            ui.set_width(300.0);
+            // Menus draw buttons without a frame, but boxes and sliders are invisible that way.
+            ui.set_style(ui.ctx().global_style());
+            ui.visuals_mut().widgets.inactive.bg_fill = c.line;
+            let o = &mut self.settings.options;
+            ui.label(bold("If a file exists already"));
+            for k in Conflict::ALL {
+                ui.radio_value(&mut o.conflict, k, k.label());
+            }
+            ui.separator();
+            ui.checkbox(&mut o.verify, "Check every copy");
+            ui.label(RichText::new("Reads each file back and compares checksums. Safer, but slower.").small().color(c.muted));
+            ui.add_space(4.0);
+            ui.label("Files at the same time");
+            ui.add(Slider::new(&mut o.workers, 0..=64).custom_formatter(|n, _| if n == 0.0 { "Auto".into() } else { format!("{n:.0}") }));
+            ui.add_space(4.0);
+            ui.label("Speed limit");
+            let mut mb = o.speed_limit as f64 / 1048576.0;
+            let limit = Slider::new(&mut mb, 0.0..=1000.0).logarithmic(true).smallest_positive(0.5).custom_formatter(|n, _| if n == 0.0 { "None".into() } else { format!("{n:.1} MB/s") });
+            if ui.add(limit).changed() {
+                o.speed_limit = (mb * 1048576.0) as u64;
+            }
+            ui.separator();
+            hidden_changed = ui.checkbox(&mut self.settings.show_hidden, "Show hidden files").changed();
+        });
+        if hidden_changed {
+            self.save();
+            self.files.show_hidden = self.settings.show_hidden;
+            self.files.arrange();
+            if self.results.is_some() {
+                self.start_search();
+            }
+        }
+    }
+
+    /// Says what was copied and offers to paste it, for everyone who does not know the keys.
+    fn paste_bar(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let Some(clip) = &self.clipboard else { return };
+        let c = colors(ui);
+        let target = self.no_target().is_none();
+        Frame::new().fill(c.selected).corner_radius(8).inner_margin(Margin::symmetric(12, 5)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if clip.cut { icon::SCISSORS } else { icon::COPY }).size(16.0));
+                let what = match clip.items.as_slice() {
+                    [one] => format!("\"{}\"", one.name),
+                    many => count(many.len(), "item", "items"),
+                };
+                let from = if clip.conn.is_some() { format!(" from {}", clip.place) } else { String::new() };
+                let hint = match (target, clip.cut) {
+                    (false, _) => "Open the folder where it should go.",
+                    (_, true) => "Pasting moves it here.",
+                    _ => "",
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::new("Clear").frame_when_inactive(false)).clicked() {
+                        actions.push(Action::ClearClipboard);
+                    }
+                    if primary(ui, "Paste here", target, vec2(100.0, 28.0)) {
+                        actions.push(Action::Paste);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(format!("{what}{from} ready to paste.  {hint}")).truncate());
+                    });
+                });
             });
-            combo.response.labelled_by(label.id);
-            let menu = containers::menu::MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-            containers::menu::MenuButton::new(format!("{}  Options", icon::SLIDERS_HORIZONTAL)).config(menu).ui(ui, |ui| {
-                ui.set_width(300.0);
-                ui.checkbox(&mut o.verify, "Check every copy");
-                ui.label(RichText::new("Reads each file back and compares checksums. Safer, but slower.").small().color(c.muted));
-                ui.add_space(4.0);
-                ui.label("Files at the same time");
-                ui.add(Slider::new(&mut o.workers, 0..=64).custom_formatter(|n, _| if n == 0.0 { "Auto".into() } else { format!("{n:.0}") }));
-                ui.add_space(4.0);
-                ui.label("Speed limit");
-                let mut mb = o.speed_limit as f64 / 1048576.0;
-                let limit = Slider::new(&mut mb, 0.0..=1000.0).logarithmic(true).smallest_positive(0.5).custom_formatter(|n, _| if n == 0.0 { "None".into() } else { format!("{n:.1} MB/s") });
-                if ui.add(limit).changed() {
-                    o.speed_limit = (mb * 1048576.0) as u64;
+        });
+        ui.add_space(4.0);
+    }
+
+    fn message(&mut self, ui: &mut Ui) {
+        let c = colors(ui);
+        let mut closed = false;
+        for (text, bad) in self.error.iter().map(|e| (e, true)).chain(self.notice.iter().map(|(t, bad)| (t, *bad))) {
+            let color = if bad { c.bad } else { c.text };
+            ui.horizontal(|ui| {
+                ui.colored_label(if bad { c.bad } else { c.accent }, RichText::new(if bad { icon::WARNING_CIRCLE } else { icon::INFO }).size(16.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    closed |= icon_button(ui, icon::X, "Close this message", true);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(Label::new(RichText::new(text).color(color)).wrap()));
+                });
+            });
+        }
+        if closed {
+            self.error = None;
+            self.notice = None;
+        }
+    }
+
+    fn main_area(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        self.paste_bar(ui, actions);
+        card(ui).inner_margin(Margin { left: 10, right: 10, top: 8, bottom: 6 }).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            self.message(ui);
+            let mut status = vec![];
+            if let Some(r) = &self.results {
+                let done = r.search.is_done();
+                let folders = count(r.search.folders(), "folder", "folders");
+                ui.horizontal(|ui| {
+                    if !done {
+                        ui.spinner();
+                    }
+                    let name = self.folder_name();
+                    let text = match (r.list.len(), done) {
+                        (0, true) => format!("Nothing in {name} fits \"{}\"", self.query.trim()),
+                        (0, false) => format!("Searching {name}…"),
+                        (n, _) => format!("{} found in {name}", count(n, "item", "items")),
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close search").clicked() {
+                            actions.push(Action::StopSearch);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(Label::new(bold(text)).truncate());
+                            ui.add(Label::new(RichText::new(if done { format!("{folders} searched") } else { format!("Searching…  {folders} so far") }).color(colors(ui).muted)).truncate());
+                        });
+                    });
+                });
+                if r.search.is_full() {
+                    status.push(format!("Only the first {} are shown. Type more to find less", count(r.list.len(), "result", "results")));
+                }
+                if r.search.skipped() > 0 {
+                    status.push(format!("{} could not be opened", count(r.search.skipped(), "folder", "folders")));
+                }
+            }
+
+            let can_paste = self.no_target().is_none();
+            let (store, dir, top) = (self.store.clone(), self.dir.clone(), self.folder_name());
+            let folder = |e: &Entry| {
+                let parent = store.as_ref().and_then(|s| s.parent(&e.path)).unwrap_or_default();
+                match parent.strip_prefix(dir.as_str()).unwrap_or(&parent).trim_matches(['/', '\\']) {
+                    "" => top.clone(),
+                    below => below.to_string(),
+                }
+            };
+            let (busy, failed, searching) = (self.loading.is_some(), self.error.is_some(), self.results.is_some());
+            let list = self.list();
+            let height = ui.available_height() - 28.0;
+            ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+                ui.set_min_size(vec2(ui.available_width(), height));
+                if list.len() == 0 && !searching && !busy && !failed {
+                    let at = pos2(ui.max_rect().center().x, ui.max_rect().top() + 70.0);
+                    ui.painter().text(at, Align2::CENTER_CENTER, "This folder is empty", TextStyle::Body.resolve(ui.style()), colors(ui).muted);
+                }
+                list.ui(ui, can_paste, folder, actions);
+            });
+            status.insert(0, list.summary());
+            if self.opening {
+                status.push("Opening…".into());
+            }
+            ui.spacing_mut().interact_size.y = 18.0;
+            ui.horizontal(|ui| {
+                ui.add(Label::new(RichText::new(status.join("  ·  ")).small().color(colors(ui).muted)).truncate());
+                if self.opening {
+                    ui.add(Spinner::new().size(14.0));
                 }
             });
         });
-        let size: u64 = items.iter().map(|i| i.size).sum();
-        let hint = if let Some(p) = &self.problem {
-            RichText::new(p).color(c.bad)
-        } else if !writable {
-            RichText::new("Web links are download only. Put them on the left side.").color(c.muted)
-        } else if items.is_empty() {
-            RichText::new("Select files or folders on the left. Hold Ctrl or Shift for several.").color(c.muted)
-        } else if !to_folder {
-            RichText::new("Open the folder on the right where the files should go.").color(c.muted)
-        } else {
-            let files = if items.iter().any(|i| i.is_dir) { String::new() } else { format!("{} ", fmt_bytes(size)) };
-            let place = if self.panes[1].conn.is_some() { format!("{} on {}", target, self.panes[1].place()) } else { target };
-            RichText::new(format!("{files}to {place}")).color(c.muted)
-        };
-        ui.add(Label::new(hint).truncate());
-        if go {
-            self.start();
+    }
+
+    fn keys(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        // Whatever is typed belongs to an open dialog or menu.
+        if self.dialog.is_some() || ctx.any_popup_open() {
+            return;
+        }
+        let typing = ctx.text_edit_focused();
+        // Otherwise the keys belong to the button that has the focus.
+        let focus = ctx.memory(|m| m.focused());
+        let free = focus.is_none() || focus == self.list().focused;
+        for e in ctx.input(|i| i.events.clone()) {
+            match e {
+                Event::Key { key, pressed: true, modifiers: m, .. } => match key {
+                    Key::F5 => actions.push(Action::Refresh),
+                    Key::F3 => ctx.memory_mut(|m| m.request_focus(search_id())),
+                    Key::F if m.command => ctx.memory_mut(|m| m.request_focus(search_id())),
+                    Key::L if m.command => self.address.edit(&self.dir),
+                    Key::D if m.alt => self.address.edit(&self.dir),
+                    _ if typing => {}
+                    Key::ArrowLeft if m.alt => actions.push(Action::Back),
+                    Key::ArrowRight if m.alt => actions.push(Action::Forward),
+                    Key::ArrowUp if m.alt => actions.push(Action::Up),
+                    Key::A if m.command => actions.push(Action::SelectAll),
+                    Key::Escape if self.results.is_some() => actions.push(Action::StopSearch),
+                    Key::Escape => self.files.clear_selection(),
+                    Key::Backspace if self.results.is_some() => actions.push(Action::StopSearch),
+                    Key::Backspace => actions.push(Action::Up),
+                    Key::Enter if free => self.list().open_selected(actions),
+                    _ if free && !m.command && !m.alt => {
+                        if self.list().key(key, m.shift) && let Some(row) = focus {
+                            ctx.memory_mut(|m| m.surrender_focus(row));
+                        }
+                    }
+                    _ => {}
+                },
+                // Without text on the clipboard of the system, only letting go of Ctrl+V is reported.
+                Event::Key { key: Key::V, pressed: false, modifiers: m, .. } => {
+                    if !std::mem::take(&mut self.pasted) && m.command && !typing {
+                        actions.push(Action::Paste);
+                    }
+                }
+                Event::Paste(_) | Event::PasteImage(_) => {
+                    self.pasted = true;
+                    if !typing {
+                        actions.push(Action::Paste);
+                    }
+                }
+                Event::Copy if !typing => actions.push(Action::Copy),
+                Event::Cut if !typing => actions.push(Action::Cut),
+                Event::Text(t) if free => self.list().type_to_select(&t),
+                Event::PointerButton { button: PointerButton::Extra1, pressed: true, .. } => actions.push(Action::Back),
+                Event::PointerButton { button: PointerButton::Extra2, pressed: true, .. } => actions.push(Action::Forward),
+                // A stick may have been plugged in meanwhile.
+                Event::WindowFocused(true) => self.find_drives(),
+                _ => {}
+            }
         }
     }
 
     fn handle_drops(&mut self, ctx: &Context) {
-        let paths: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        // Dropped items are shown and selected on the left, so nothing starts by accident.
-        if let Some(dir) = paths.first().and_then(|p| p.parent()) {
-            let dir = dir.to_string_lossy().into_owned();
-            self.panes[0].select_next = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-            self.panes[0].selected.clear();
-            self.load(0, Arc::new(Local::new(None)), None, dir);
+        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if paths.is_empty() || self.dialog.is_some() || self.quitting {
+            return;
+        }
+        match (self.no_target(), &self.store) {
+            // Asked first, so nothing starts by accident.
+            (None, Some(store)) => {
+                let title = if self.conn.is_some() { format!("\"{}\" on {}", self.folder_name(), self.place()) } else { format!("\"{}\"", self.folder_name()) };
+                self.dialog = Some(Dialog::Drop(Dropped { paths, store: store.clone(), dir: self.dir.clone(), title }));
+            }
+            (why, _) => self.notice = Some((why.unwrap_or_default().into(), false)),
         }
     }
 
     fn settle_jobs(&mut self, ctx: &Context) {
         let mut finished = false;
+        let mut stale = false;
+        let open = self.store.as_ref().map(|s| (s.id(), self.dir.clone()));
         for c in self.cards.iter_mut().filter(|c| !c.settled && c.job.is_finished()) {
             c.settled = true;
             c.open |= c.job.failure_count() > 0;
             finished = true;
+            // Copied folders may have changed something further down as well.
+            stale |= open.as_ref().is_some_and(|(id, dir)| c.touched.iter().any(|(s, d)| s == id && dir.to_lowercase().starts_with(&d.to_lowercase())));
+            if c.job.opts.move_files && self.results.is_some() {
+                self.typed_at = Some(Instant::now());
+            }
         }
         if finished {
             ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(UserAttentionType::Informational));
-            for side in 0..2 {
-                if self.panes[side].loading.is_none() && self.panes[side].store.is_some() {
-                    let dir = self.panes[side].dir.clone();
-                    self.act(Action::Open(side, dir));
-                }
+            if stale && self.loading.is_none() {
+                self.refresh();
             }
         }
         let busy = self.cards.iter().any(|c| !c.job.is_finished());
@@ -451,35 +1119,59 @@ impl App {
             }
         }
     }
-}
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn run_search(&mut self, ctx: &Context) {
+        match self.typed_at.map(|t| t.elapsed()) {
+            Some(t) if t >= PAUSE && !self.opening => self.start_search(),
+            Some(t) => ctx.request_repaint_after(PAUSE.saturating_sub(t).max(Duration::from_millis(20))),
+            None => {}
+        }
+        if let Some(r) = &mut self.results {
+            // Asked before taking the results, or the last ones could be missed.
+            if !r.search.is_done() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            r.list.add(r.search.take());
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.receive(0);
-        self.receive(1);
+        self.receive();
         self.handle_drops(&ctx);
         self.settle_jobs(&ctx);
-        if ctx.input(|i| i.key_pressed(Key::F5)) {
-            for side in 0..2 {
-                self.act(Action::Open(side, self.panes[side].dir.clone()));
-            }
-        }
-
-        let bar = |ui: &Ui, top, bottom| Frame::new().fill(colors(ui).page).inner_margin(Margin { left: 14, right: 14, top, bottom });
-        Panel::top("top").frame(bar(ui, 10, 4)).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
-        let frame = bar(ui, 8, 12);
-        Panel::bottom("transfers").frame(frame).resizable(true).default_size(190.0).size_range(90.0..=420.0).show(ui, |ui| transfers::ui(ui, &mut self.cards));
-        Panel::bottom("actions").frame(bar(ui, 8, 8)).show_separator_line(false).show(ui, |ui| self.action_bar(ui));
+        self.run_search(&ctx);
         let mut actions = vec![];
-        CentralPanel::default().frame(bar(ui, 4, 0)).show(ui, |ui| {
-            let (connections, hidden) = (&self.settings.connections, self.settings.show_hidden);
-            let [left, right] = &mut self.panes;
-            const GAP: f32 = 12.0;
-            let all = ui.available_rect_before_wrap();
-            let (a, b) = all.split_left_right_at_x(all.center().x);
-            for (pane, rect) in [(left, a.with_max_x(a.max.x - GAP / 2.0)), (right, b.with_min_x(b.min.x + GAP / 2.0))] {
-                ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| pane.ui(ui, connections, hidden, &mut actions));
+        self.keys(&ctx, &mut actions);
+
+        let bar = |ui: &Ui, top, bottom| Frame::new().fill(colors(ui).page).inner_margin(Margin { left: 12, right: 12, top, bottom });
+        Panel::top("top").frame(bar(ui, 10, 2)).show_separator_line(false).show(ui, |ui| {
+            self.toolbar(ui, &mut actions);
+            self.command_row(ui, &mut actions);
+        });
+        if self.cards.is_empty() {
+            let frame = bar(ui, 4, 6);
+            Panel::bottom("no transfers").frame(frame).show_separator_line(false).resizable(false).exact_size(38.0).show(ui, |ui| transfers::ui(ui, &mut self.cards));
+        } else {
+            let frame = bar(ui, 8, 12);
+            Panel::bottom("transfers").frame(frame).resizable(true).default_size(180.0).size_range(90.0..=420.0).show(ui, |ui| transfers::ui(ui, &mut self.cards));
+        }
+        let frame = Frame::new().fill(colors(ui).page).inner_margin(Margin { left: 10, right: 6, top: 4, bottom: 4 });
+        Panel::left("places").frame(frame).resizable(true).show_separator_line(false).default_size(236.0).size_range(160.0..=360.0).show(ui, |ui| {
+            places::ui(ui, &self.quick, &self.drives, &self.settings.connections, &self.nearby, self.conn.as_ref(), &self.dir, &mut actions);
+        });
+        let frame = Frame::new().fill(colors(ui).page).inner_margin(Margin { left: 4, right: 12, top: 4, bottom: 4 });
+        CentralPanel::default().frame(frame).show(ui, |ui| {
+            let area = ui.max_rect();
+            self.main_area(ui, &mut actions);
+            if ctx.input(|i| !i.raw.hovered_files.is_empty()) && self.dialog.is_none() {
+                let c = colors(ui);
+                let text = match self.no_target() {
+                    None => format!("Drop here to copy into \"{}\"", self.folder_name()),
+                    Some(why) => why.into(),
+                };
+                ui.painter().rect(area, 10, c.selected.gamma_multiply(0.92), Stroke::new(2.0, c.accent), StrokeKind::Inside);
+                ui.painter().text(area.center(), Align2::CENTER_CENTER, text, FontId::proportional(18.0), c.text);
             }
         });
         for a in actions {
@@ -489,11 +1181,18 @@ impl eframe::App for App {
             let sharing = self.server.as_ref().map(|(s, code)| {
                 ctx.request_repaint_after(Duration::from_secs(1));
                 let ip = if s.addr.ip().is_unspecified() { own_address().unwrap_or(s.addr.ip()) } else { s.addr.ip() };
-                Sharing { address: ip.to_string(), code: code.clone(), peers: s.peers() }
+                Sharing { address: ip.to_string(), code: code.clone(), peers: s.peers(), folders: self.shared.clone() }
             });
             let a = dialogs::show(&ctx, d, sharing.as_ref());
             self.answer(a);
         }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.look_around();
+        self.show(ui);
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

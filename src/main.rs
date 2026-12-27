@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Desktop app. Pick files on the left, a folder on the right, press the button.
+//! Desktop app. Looks like a file manager: select, copy, open another folder, paste.
 
 mod ui;
 

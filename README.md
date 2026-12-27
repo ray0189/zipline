@@ -10,6 +10,17 @@ Fast parallel file transfer for Windows and Linux, with a desktop app and a comm
 - **Build it yourself:** `cargo build --release`. For servers, without the window:
   `cargo build --release --no-default-features --bin zipline-cli`
 
+## The window
+
+It works like Windows Explorer: folders, drives and other computers on the left, one list of files on the right.
+
+- **Copy:** select files, press **Copy** (or Ctrl+C), open the folder where they should go, press **Paste** (Ctrl+V).
+  **Cut** moves them. Files can also be dropped into the window.
+- **Search:** type in the box at the top right. It looks into subfolders too, also on other computers.
+  `*.jpg` finds all files with this ending.
+- **Other computers:** those that share something in your network appear on the left by themselves. Click one and
+  enter its code once.
+
 ## Where it can copy from and to
 
 | Place | Notes |
@@ -27,8 +38,9 @@ Fast parallel file transfer for Windows and Linux, with a desktop app and a comm
 
 Windows and Linux can be mixed. In the app:
 
-1. On one computer, press **Share this PC**, choose a folder and start sharing.
-2. On the other, choose **Add a PC, server or cloud**, and enter the address and code.
+1. On one computer, press **Share this PC**, choose one or more folders and start sharing.
+2. On the other, click the computer under **On your network** and enter the code. If it is not listed, choose
+   **Add a PC, server or cloud** and enter the address too.
 
 On the command line:
 
@@ -43,7 +55,7 @@ zipline-cli copy photos zipline://192.168.1.20/
 
 In PowerShell, write `$env:ZIPLINE_TO_PASSWORD = "the code"` instead of the `export` line.
 
-Port 47800 (TCP) has to be allowed by the firewall of the computer that shares. Both computers need the
+Port 47800 (TCP, and UDP to be found) has to be allowed by the firewall of the computer that shares. Both computers need the
 same version of Zipline.
 
 ### Connect once, then use a name
