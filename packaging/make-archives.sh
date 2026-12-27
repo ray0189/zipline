@@ -33,7 +33,7 @@ tarball() {
     tar -C "$work" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
 }
 
-server=("$here/install-server.sh" "$here/zipline.service" "$root/README.md")
+server=("$here/install-server.sh" "$here/zipline.service" "$root/README.md" "$root/LICENSE")
 
 tarball "zipline-$version-linux-x86_64" \
     "$programs/linux-desktop-x86_64/zipline" "$programs/linux-cli-x86_64/zipline-cli" "${server[@]}"
@@ -43,7 +43,7 @@ done
 
 windows=zipline-$version-windows-x86_64
 mkdir "$work/$windows"
-cp "$programs/windows-x86_64/zipline.exe" "$programs/windows-x86_64/zipline-cli.exe" "$root/README.md" "$work/$windows/"
+cp "$programs/windows-x86_64/zipline.exe" "$programs/windows-x86_64/zipline-cli.exe" "$root/README.md" "$root/LICENSE" "$work/$windows/"
 (cd "$work" && zip -qr "$out/$windows.zip" "$windows")
 
 cd "$out"

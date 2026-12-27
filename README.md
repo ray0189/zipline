@@ -176,3 +176,7 @@ Linux both are in `~/.config/zipline`; passwords are not encrypted there, but on
 ## Tests
 
 `cargo test --release` runs everything on local folders and on connections inside this computer.
+
+## License
+
+[MIT](LICENSE)
