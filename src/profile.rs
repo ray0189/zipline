@@ -157,12 +157,14 @@ pub struct Settings {
     pub folders: [String; 2],
     /// The folder other computers may connect to while sharing is on.
     pub share_folder: String,
+    /// More folders that are shared together with the first one.
+    pub share_more: Vec<String>,
     pub share_writable: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { connections: vec![], options: Default::default(), show_hidden: false, folders: Default::default(), share_folder: String::new(), share_writable: false }
+        Self { connections: vec![], options: Default::default(), show_hidden: false, folders: Default::default(), share_folder: String::new(), share_more: vec![], share_writable: false }
     }
 }
 

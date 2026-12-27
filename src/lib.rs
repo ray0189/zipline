@@ -4,6 +4,7 @@ pub mod backend;
 pub mod engine;
 pub mod link;
 pub mod profile;
+pub mod search;
 
 /// Human readable byte count, e.g. `1.4 GB`.
 pub fn fmt_bytes(n: u64) -> String {

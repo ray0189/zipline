@@ -1,17 +1,29 @@
 //! Windows that ask something.
 
-use super::theme::*;
+use super::{files::count, theme::*};
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
-use zipline::backend::sftp::UnknownHost;
+use std::path::PathBuf;
+use zipline::backend::{Store, sftp::UnknownHost};
 use zipline::profile::{Kind, Profile};
 
 pub enum Dialog {
     Connection(Box<ConnectionForm>),
-    Trust { host: UnknownHost, side: usize, profile: Profile, password: String },
-    NewFolder { side: usize, name: String },
-    Share { folder: String, writable: bool, error: Option<String> },
+    Trust { host: UnknownHost, profile: Profile, password: String },
+    NewFolder { name: String },
+    /// Files from another program were dropped onto the window.
+    Drop(Dropped),
+    Share { folders: Vec<String>, writable: bool, error: Option<String> },
     Quit,
+}
+
+/// Where dropped files will go is decided when they are dropped.
+pub struct Dropped {
+    pub paths: Vec<PathBuf>,
+    pub store: Store,
+    pub dir: String,
+    /// How the folder is called in the question.
+    pub title: String,
 }
 
 /// What the sharing window shows while sharing is on.
@@ -19,35 +31,40 @@ pub struct Sharing {
     pub address: String,
     pub code: String,
     pub peers: usize,
+    /// What others really can open right now.
+    pub folders: Vec<String>,
 }
 
 pub struct ConnectionForm {
-    pub side: usize,
     pub profile: Profile,
     pub password: String,
     pub remember: bool,
     pub is_new: bool,
     pub error: Option<String>,
     port: String,
+    /// Everything but the code is known already.
+    only_code: bool,
 }
 
 pub enum Answer {
     Open,
     Close,
-    Connect { side: usize, profile: Profile, password: String, remember: bool },
+    Connect { profile: Profile, password: String, remember: bool },
     Delete(String),
-    Trust(UnknownHost, usize, Profile, String),
-    CreateFolder(usize, String),
-    StartSharing { folder: String, writable: bool },
+    Trust(UnknownHost, Profile, String),
+    CreateFolder(String),
+    CopyDropped,
+    StartSharing { folders: Vec<String>, writable: bool },
     StopSharing,
     NewCode,
     Quit,
 }
 
 impl ConnectionForm {
-    pub fn new(side: usize, profile: Profile, password: String, is_new: bool, error: Option<String>) -> Self {
+    pub fn new(profile: Profile, password: String, is_new: bool, error: Option<String>) -> Self {
         let port = if profile.port == 0 { String::new() } else { profile.port.to_string() };
-        Self { side, profile, password, remember: true, is_new, error, port }
+        let only_code = is_new && profile.kind == Kind::Zipline && !profile.host.is_empty() && password.is_empty();
+        Self { profile, password, remember: true, is_new, error, port, only_code }
     }
 
     fn row(ui: &mut Ui, label: &str, text: &mut String, hint: &str, secret: bool) -> Response {
@@ -79,7 +96,7 @@ impl ConnectionForm {
                 _ => ("Server", "server.example.com or 192.168.1.20"),
             };
             let r = Self::row(ui, label, &mut p.host, hint, false);
-            if self.is_new && self.error.is_none() && ui.memory(|m| m.focused().is_none()) {
+            if self.is_new && !self.only_code && self.error.is_none() && ui.memory(|m| m.focused().is_none()) {
                 r.request_focus();
             }
             if p.kind == Kind::S3 {
@@ -95,7 +112,10 @@ impl ConnectionForm {
                 _ => "",
             };
             if p.kind == Kind::Zipline {
-                Self::row(ui, "Code", &mut self.password, "ABCDE-FGHJK-LMNPQ-RSTUV", false);
+                let r = Self::row(ui, "Code", &mut self.password, "ABCDE-FGHJK-LMNPQ-RSTUV", false);
+                if self.only_code && self.error.is_none() && ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
             } else {
                 Self::row(ui, user, &mut p.user, optional, false);
                 let pass_hint = if p.kind == Kind::Sftp { "Password, or passphrase of the key" } else { optional };
@@ -148,7 +168,7 @@ impl ConnectionForm {
                         }
                     },
                 }
-                answer = Answer::Connect { side: self.side, profile: p.clone(), password: self.password.clone(), remember: self.remember };
+                answer = Answer::Connect { profile: p.clone(), password: self.password.clone(), remember: self.remember };
             }
             if ui.button("Cancel").clicked() {
                 answer = Answer::Close;
@@ -166,14 +186,17 @@ impl ConnectionForm {
 }
 
 /// The window behind "Share this PC".
-fn share_ui(ui: &mut Ui, folder: &mut String, writable: &mut bool, error: &Option<String>, on: Option<&Sharing>) -> Answer {
+fn share_ui(ui: &mut Ui, folders: &mut Vec<String>, writable: &mut bool, error: &Option<String>, on: Option<&Sharing>) -> Answer {
     let c = colors(ui);
     let mut a = Answer::Open;
-    let access = |w: bool| if w { "Others can add, change and delete files in it." } else { "Others can only copy files from it." };
+    let access = |w: bool| if w { "Others can add, change and delete files there." } else { "Others can only copy files from there." };
     if let Some(s) = on {
         ui.heading(bold("This PC is shared"));
-        ui.label(format!("{folder}\n{}", access(*writable)));
-        ui.label(RichText::new("On the other PC, open the \"This PC\" menu in Zipline, choose \"Add a PC, server or cloud\" and enter:").color(c.muted));
+        for f in &s.folders {
+            ui.add(Label::new(f).truncate());
+        }
+        ui.label(access(*writable));
+        ui.label(RichText::new("On the other PC, open Zipline, click \"Add a PC, server or cloud…\" on the left and enter:").color(c.muted));
         Grid::new("sharing").num_columns(3).spacing([14.0, 9.0]).show(ui, |ui| {
             for (label, value) in [("Address", &s.address), ("Code", &s.code)] {
                 ui.label(label);
@@ -205,16 +228,34 @@ fn share_ui(ui: &mut Ui, folder: &mut String, writable: &mut bool, error: &Optio
         return a;
     }
     ui.heading(bold("Share this PC"));
-    ui.label("Lets another PC with Zipline connect to one folder here. The connection is encrypted and needs a code.");
-    ui.horizontal(|ui| {
-        let l = ui.label("Folder");
-        ui.add(TextEdit::singleline(folder).hint_text("Choose a folder").desired_width(250.0).margin(Margin::symmetric(8, 7))).labelled_by(l.id);
-        if ui.button("Browse…").clicked()
-            && let Some(f) = rfd::FileDialog::new().set_title("Choose the folder to share").pick_folder()
-        {
-            *folder = f.to_string_lossy().into_owned();
-        }
-    });
+    ui.label("Lets another PC with Zipline connect to the folders you choose here. The connection is encrypted and needs a code.");
+    if folders.is_empty() {
+        folders.push(String::new());
+    }
+    let several = folders.len() > 1;
+    let mut remove = None;
+    for (i, folder) in folders.iter_mut().enumerate() {
+        ui.push_id(i, |ui| {
+            ui.horizontal(|ui| {
+                let l = ui.label("Folder");
+                ui.add(TextEdit::singleline(folder).hint_text("Choose a folder").desired_width(230.0).margin(Margin::symmetric(8, 7))).labelled_by(l.id);
+                if ui.button("Browse…").clicked()
+                    && let Some(f) = rfd::FileDialog::new().set_title("Choose the folder to share").pick_folder()
+                {
+                    *folder = f.to_string_lossy().into_owned();
+                }
+                if several && icon_button(ui, icon::X, "Do not share this folder", true) {
+                    remove = Some(i);
+                }
+            });
+        });
+    }
+    if let Some(i) = remove {
+        folders.remove(i);
+    }
+    if ui.button(format!("{}  Add another folder", icon::PLUS)).clicked() {
+        folders.push(String::new());
+    }
     ui.checkbox(writable, "Let others add, change and delete files");
     ui.label(RichText::new("Windows may ask whether Zipline can use the network. Allow it for private networks.").small().color(c.muted));
     if let Some(e) = error {
@@ -222,8 +263,8 @@ fn share_ui(ui: &mut Ui, folder: &mut String, writable: &mut bool, error: &Optio
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if primary(ui, "Start sharing", !folder.trim().is_empty(), vec2(120.0, 32.0)) {
-            a = Answer::StartSharing { folder: folder.trim().to_string(), writable: *writable };
+        if primary(ui, "Start sharing", folders.iter().any(|f| !f.trim().is_empty()), vec2(120.0, 32.0)) {
+            a = Answer::StartSharing { folders: folders.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect(), writable: *writable };
         }
         if ui.button("Cancel").clicked() {
             a = Answer::Close;
@@ -238,7 +279,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, sharing: Option<&Sharing>) -> An
         ui.spacing_mut().item_spacing.y = 8.0;
         match dialog {
             Dialog::Connection(f) => f.ui(ui),
-            Dialog::Trust { host, side, profile, password } => {
+            Dialog::Trust { host, profile, password } => {
                 ui.heading(bold(format!("Do you trust {}?", host.host)));
                 ui.label("You are connecting to this server for the first time. If you can, compare this fingerprint with the one shown on the server:");
                 ui.add(Label::new(RichText::new(&host.fingerprint).monospace()).selectable(true).wrap());
@@ -246,7 +287,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, sharing: Option<&Sharing>) -> An
                 let mut a = Answer::Open;
                 ui.horizontal(|ui| {
                     if primary(ui, "Trust and connect", true, vec2(140.0, 32.0)) {
-                        a = Answer::Trust(host.clone(), *side, profile.clone(), password.clone());
+                        a = Answer::Trust(host.clone(), profile.clone(), password.clone());
                     }
                     if ui.button("Cancel").clicked() {
                         a = Answer::Close;
@@ -254,7 +295,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, sharing: Option<&Sharing>) -> An
                 });
                 a
             }
-            Dialog::NewFolder { side, name } => {
+            Dialog::NewFolder { name } => {
                 ui.heading(bold("New folder"));
                 let r = ui.add(TextEdit::singleline(name).hint_text("Folder name").desired_width(300.0).margin(Margin::symmetric(8, 7)));
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -265,7 +306,7 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, sharing: Option<&Sharing>) -> An
                 let mut a = Answer::Open;
                 ui.horizontal(|ui| {
                     if primary(ui, "Create", ok, vec2(90.0, 32.0)) || enter && ok {
-                        a = Answer::CreateFolder(*side, name.trim().to_string());
+                        a = Answer::CreateFolder(name.trim().to_string());
                     }
                     if ui.button("Cancel").clicked() {
                         a = Answer::Close;
@@ -273,7 +314,26 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, sharing: Option<&Sharing>) -> An
                 });
                 a
             }
-            Dialog::Share { folder, writable, error } => share_ui(ui, folder, writable, error, sharing),
+            Dialog::Drop(d) => {
+                let what = match d.paths.as_slice() {
+                    [one] => format!("\"{}\"", one.file_name().unwrap_or(one.as_os_str()).to_string_lossy()),
+                    many => count(many.len(), "item", "items"),
+                };
+                ui.heading(bold(format!("Copy {what} here?")));
+                ui.label(format!("The copy goes into {}. The originals stay where they are.", d.title));
+                ui.add_space(6.0);
+                let mut a = Answer::Open;
+                ui.horizontal(|ui| {
+                    if primary(ui, "Copy here", true, vec2(110.0, 32.0)) {
+                        a = Answer::CopyDropped;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        a = Answer::Close;
+                    }
+                });
+                a
+            }
+            Dialog::Share { folders, writable, error } => share_ui(ui, folders, writable, error, sharing),
             Dialog::Quit => {
                 ui.heading(bold("Stop the transfer and quit?"));
                 ui.label("Files that are already copied stay. Copy the same items again later to continue with the rest.");
