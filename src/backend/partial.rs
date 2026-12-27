@@ -131,8 +131,8 @@ impl Upload for PartFile {
             return Err(err(ErrorKind::InvalidInput, "This part lies outside of the file"));
         }
         // Each part has its own handle: Windows serialises requests on a shared one.
-        // On Windows, going past the file cache makes writing three times faster here. It needs whole pages, so
-        // only the last part of the file may end in the middle of one.
+        // On Windows, going past the file cache makes writing three times faster here. It needs whole
+        // pages, so only the last part of the file may end in the middle of one.
         let page = PAGE as u64;
         let last = self.size == Some(offset.wrapping_add(len));
         let direct = offset % page == 0 && self.size.is_some() && (last || len % page == 0);

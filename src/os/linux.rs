@@ -89,7 +89,8 @@ pub fn set_sparse(_: &File, _: bool) {}
 /// Open or create a file that nobody else can open like this meanwhile.
 pub fn open_alone(path: &Path) -> io::Result<File> {
     loop {
-        let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        // Someone else could have put a link there that leads to another file.
+        let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).custom_flags(libc::O_NOFOLLOW).open(path)?;
         match f.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(ErrorKind::ResourceBusy.into()),
@@ -143,8 +144,12 @@ pub fn connect_share(_share: &str, _user: &str, _password: &str) -> Result<()> {
 /// Give a finished file its real name, and its final permissions. Without `mode`, for files that come
 /// from Windows, a file that is replaced passes its permissions on.
 pub fn publish(tmp: &Path, dst: &Path, replace: bool, mode: Option<u32>) -> io::Result<()> {
-    if mode.is_some() {
-        restrict(&File::open(tmp)?, mode)?;
+    if let Some(mode) = mode {
+        // Not through an open file, because the owner may lack the permission to read it.
+        let now = fs::metadata(tmp)?.mode() & 0o777;
+        if now & mode != now {
+            let _ = fs::set_permissions(tmp, Permissions::from_mode(now & mode));
+        }
     } else if replace && let Ok(old) = fs::metadata(dst) {
         let _ = fs::set_permissions(tmp, Permissions::from_mode(old.mode() & 0o777));
     }
