@@ -5,9 +5,11 @@
 //!   (`NNpsk0`, X25519, AES-256-GCM, SHA-256). Both sides prove that they know the pairing code.
 //! * On top runs a simple exchange: the client sends a [`Request`], the server a [`Reply`].
 //!   File contents follow as raw blocks.
+//! * Computers that share a folder can be found in the local network, see [`discover`].
 //! * Contents are compressed when that is quicker than sending them as they are.
 //! * Many small files travel in one request, large files in parts that survive a lost connection.
 
+pub mod discover;
 pub mod server;
 
 use crate::backend::{Entry, err};

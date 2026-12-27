@@ -3,8 +3,9 @@
 
 use crate::backend::{Store, ftp, link::Link, http::Http, local, s3::S3, sftp, webdav::WebDav};
 use crate::os;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 pub use crate::os::{delete_password, load_password, save_password};
@@ -157,6 +158,7 @@ impl Profile {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// A copy. See [`load_connections`] and [`change_connections`].
     pub connections: Vec<Profile>,
     pub options: crate::engine::Options,
     pub show_hidden: bool,
@@ -173,6 +175,40 @@ impl Default for Settings {
     }
 }
 
+fn connections_file() -> PathBuf {
+    config_dir().join("places.json")
+}
+
+/// The saved connections, which the app and the command line share.
+pub fn load_connections() -> Result<Vec<Profile>> {
+    match std::fs::read(connections_file()) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("{} is damaged", connections_file().display())),
+        // Earlier versions kept them with the settings.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Settings::read().connections),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Change the saved connections. The app and the command line may do this at the same time.
+pub fn change_connections(change: impl FnOnce(&mut Vec<Profile>)) -> Result<Vec<Profile>> {
+    std::fs::create_dir_all(config_dir())?;
+    let lock = config_dir().join("places.lock");
+    let mut tries = 0;
+    let _lock = loop {
+        match os::open_alone(&lock) {
+            Err(e) if e.kind() == ErrorKind::ResourceBusy && tries < 100 => tries += 1,
+            r => break r?,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let mut all = load_connections()?;
+    change(&mut all);
+    let tmp = connections_file().with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
+    std::fs::rename(tmp, connections_file())?;
+    Ok(all)
+}
+
 pub fn config_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("ZIPLINE_CONFIG") {
         return d.into();
@@ -182,6 +218,11 @@ pub fn config_dir() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
+        let s = Self::read();
+        Self { connections: load_connections().unwrap_or_else(|_| s.connections.clone()), ..s }
+    }
+
+    fn read() -> Self {
         std::fs::read(config_dir().join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 

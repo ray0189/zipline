@@ -46,6 +46,30 @@ In PowerShell, write `$env:ZIPLINE_TO_PASSWORD = "the code"` instead of the `exp
 Port 47800 (TCP) has to be allowed by the firewall of the computer that shares. Both computers need the
 same version of Zipline.
 
+### Connect once, then use a name
+
+This works the same on Windows and Linux, and in both directions. A computer can share and connect at the
+same time.
+
+```
+zipline-cli find                 # computers in this network that share something
+zipline-cli add nas              # looks for it, asks for its code once and remembers it
+zipline-cli ls nas:
+zipline-cli copy photos nas:/backup
+zipline-cli copy nas:/backup/photos restored
+zipline-cli places               # everything that is remembered
+```
+
+If the computer is not in the same network, give its address: `zipline-cli add nas zipline://ADDRESS`.
+Other servers can be remembered too: `zipline-cli add web sftp://me@example.com`.
+
+- The app and the command line share the list of remembered computers.
+- Several folders can be shared at once: `zipline-cli share /srv/files /srv/photos`. They appear side by side.
+- If a remembered computer in the local network gets another address, Zipline looks for it and checks with
+  the code that it is the right one.
+- Being found shows the name of the computer and its port to the network, nothing else. Finding uses
+  UDP port 47800; without it, everything but `find` works.
+
 ## Linux server in two minutes
 
 The command line version runs on any 64-bit Linux without installing anything else: Debian, Ubuntu, Fedora,
@@ -64,7 +88,7 @@ Alpine, a NAS or a Raspberry Pi with a 64-bit system.
 3. The installer shows an address and a code. On your PC, open **Add a PC, server or cloud** and enter both.
 
 Without `--writable`, other computers can only read. If a firewall is active, the installer shows the
-command that opens the port (TCP 47800) but does not change the firewall itself.
+commands that open the port (47800, TCP to connect and UDP to be found) but does not change the firewall itself.
 
 To share a folder only for the moment, no installation is needed:
 

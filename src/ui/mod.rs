@@ -211,15 +211,14 @@ impl App {
                 } else {
                     profile::delete_password(&p.id);
                 }
-                match self.settings.connections.iter_mut().find(|c| c.id == p.id) {
+                self.change_connections(|all| match all.iter_mut().find(|c| c.id == p.id) {
                     Some(c) => *c = p.clone(),
-                    None => self.settings.connections.push(p.clone()),
-                }
-                self.save();
+                    None => all.push(p.clone()),
+                });
                 self.act(Action::Connect(side, p, Some(password)));
             }
             Answer::Delete(id) => {
-                self.settings.connections.retain(|c| c.id != id);
+                self.change_connections(|all| all.retain(|c| c.id != id));
                 self.stores.remove(&id);
                 self.passwords.remove(&id);
                 profile::delete_password(&id);
@@ -284,6 +283,13 @@ impl App {
             Err(e) => error = Some(format!("{e:#}")),
         }
         self.dialog = Some(Dialog::Share { folder, writable, error });
+    }
+
+    fn change_connections(&mut self, change: impl FnOnce(&mut Vec<Profile>)) {
+        match profile::change_connections(change) {
+            Ok(all) => self.settings.connections = all,
+            Err(e) => self.problem = Some(format!("The connection could not be saved: {e:#}")),
+        }
     }
 
     fn save(&mut self) {

@@ -492,3 +492,27 @@ fn slow_networks_carry_less() {
     assert_same(&d.at("src"), &d.at("shared"));
     assert_same(&d.at("src"), &d.at("back"));
 }
+
+#[test]
+fn several_folders_appear_side_by_side() {
+    let d = Dirs::new("many");
+    write(d.at("one/files/a.txt"), b"a");
+    write(d.at("two/files/b.txt"), b"b");
+    write(d.at("private/c.txt"), b"c");
+    let code = new_code();
+    let s = Server::start_many(&[d.at("one/files"), d.at("two/files"), d.at("one/files")], true, &code, HERE, 0).unwrap();
+    let l: Store = Arc::new(Link::connect("127.0.0.1", s.addr.port(), &code).unwrap());
+    let names = |dir: &str| l.list(dir).unwrap().into_iter().map(|e| e.path).collect::<Vec<_>>();
+    assert_eq!(names("/"), ["/files", "/files (2)"]);
+    assert_eq!(names("/files (2)"), ["/files (2)/b.txt"]);
+    let here: Store = Arc::new(Local::new(None));
+    good(&copy(here.clone(), &text(d.at("private")), l.clone(), "/files", Options::default()));
+    assert_eq!(fs::read(d.at("one/files/c.txt")).unwrap(), b"c");
+    good(&copy(l.clone(), "/", here, &text(d.at("back")), Options { verify: true, ..Default::default() }));
+    assert_eq!(fs::read(d.at("back/files (2)/b.txt")).unwrap(), b"b");
+    // Nothing else can be reached, and the shared folders themselves stay.
+    assert!(l.list("/private").is_err() && l.list("/files/../../../private").is_err());
+    assert!(l.mkdir("/new").is_err() && l.remove_empty_dir("/files (2)").is_err());
+    assert!(l.put_many(&[NewContents { path: "/x.txt", mtime: None, mode: None, data: b"x", replace: true }], false).unwrap()[0].is_err());
+    assert!(Server::start_many(&[d.at("one/files"), d.at("missing")], true, &code, HERE, 0).is_err());
+}

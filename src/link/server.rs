@@ -1,5 +1,6 @@
 //! The side that shares a folder.
 
+use super::discover::Responder;
 use super::*;
 use crate::backend::local::Local;
 use crate::os;
@@ -23,16 +24,19 @@ const STRANGER_TIME: Duration = Duration::from_secs(10);
 /// Clients drop unused connections earlier than this.
 const IDLE: Duration = Duration::from_secs(120);
 
-/// Shares one folder until it is dropped.
+/// Shares folders until it is dropped.
 pub struct Server {
     pub addr: SocketAddr,
     /// Waits for new connections.
     door: Option<std::thread::JoinHandle<()>>,
     shared: Arc<Shared>,
+    /// Lets others find this computer. `None` if another program is using the port for that.
+    _responder: Option<Responder>,
 }
 
 struct Shared {
-    root: PathBuf,
+    /// What is shared, by name. A single folder is shared as `/`, several appear inside of it.
+    folders: Vec<(String, PathBuf)>,
     writable: bool,
     key: [u8; 32],
     stop: AtomicBool,
@@ -59,9 +63,29 @@ struct Session {
 }
 
 impl Server {
-    pub fn start(root: &Path, writable: bool, code: &str, bind: IpAddr, port: u16) -> Result<Server> {
-        if !root.is_dir() {
+    pub fn start(folder: &Path, writable: bool, code: &str, bind: IpAddr, port: u16) -> Result<Server> {
+        Self::start_many(&[folder.into()], writable, code, bind, port)
+    }
+
+    pub fn start_many(folders: &[PathBuf], writable: bool, code: &str, bind: IpAddr, port: u16) -> Result<Server> {
+        if folders.is_empty() {
             return Err(err(ErrorKind::NotFound, "Choose an existing folder to share"));
+        }
+        let mut named: Vec<(String, PathBuf)> = vec![];
+        for f in folders {
+            if !f.is_dir() {
+                return Err(err(ErrorKind::NotFound, format!("Choose an existing folder to share. {} was not found", f.display())));
+            }
+            let path = std::path::absolute(f)?;
+            if named.iter().any(|n| n.1 == path) {
+                continue;
+            }
+            // A whole drive has no name, only a letter.
+            let name = path.file_name().map_or_else(|| text(&path).replace([':', '\\', '/'], ""), |n| n.to_string_lossy().into_owned());
+            let name = os::clean_name(if name.is_empty() { "files" } else { &name });
+            let used = |n: &str| named.iter().any(|(o, _)| o.eq_ignore_ascii_case(n));
+            let name = if used(&name) { (2..).map(|i| format!("{name} ({i})")).find(|n| !used(n)).unwrap() } else { name };
+            named.push((name, path));
         }
         let listener = TcpListener::bind((bind, port)).map_err(|e| match e.kind() {
             ErrorKind::AddrInUse => err(ErrorKind::AddrInUse, format!("Port {port} is in use. Is Zipline already sharing a folder?")),
@@ -69,7 +93,7 @@ impl Server {
         })?;
         let addr = listener.local_addr()?;
         let shared = Arc::new(Shared {
-            root: std::path::absolute(root)?,
+            folders: named,
             writable,
             key: key(code)?,
             stop: false.into(),
@@ -110,7 +134,7 @@ impl Server {
                 }
             }
         });
-        Ok(Server { addr, door: Some(door), shared })
+        Ok(Server { addr, door: Some(door), shared, _responder: Responder::start(bind, super::PORT, addr.port()).ok() })
     }
 
     /// How many computers are connected.
@@ -238,6 +262,7 @@ impl Shared {
                 let e = self.disk.stat(&text(&self.locate(&p)?))?;
                 Reply::Entries(vec![Entry { path: p, ..e }])
             }
+            Request::Mkdir(p) if self.locate(&p).is_ok_and(|p| p.is_dir()) => Reply::Done,
             Request::Mkdir(p) => {
                 self.disk.mkdir(&text(&self.target(&p)?))?;
                 Reply::Done
@@ -306,8 +331,17 @@ impl Shared {
     /// Turn a path of the protocol, such as `/photos/a.jpg`, into a real one inside the shared
     /// folder. Everything that could lead outside is refused, links included.
     fn locate(&self, path: &str) -> Result<PathBuf> {
-        let mut p = self.root.clone();
-        for name in path.split('/').filter(|n| !n.is_empty()) {
+        let mut names = path.split('/').filter(|n| !n.is_empty());
+        let mut p = match &self.folders[..] {
+            [one] => one.1.clone(),
+            many => {
+                let first = names.next().ok_or_else(|| err(ErrorKind::InvalidInput, "Open one of the shared folders first"))?;
+                let same = |n: &str| if os::IGNORES_CASE { n.to_lowercase() == first.to_lowercase() } else { n == first };
+                let found = many.iter().find(|(n, _)| same(n));
+                found.ok_or_else(|| err(ErrorKind::NotFound, format!("\"{first}\" is not shared")))?.1.clone()
+            }
+        };
+        for name in names {
             // `clean_name` changes `..`, separators, device names and `file:stream`.
             if name == "." || self.disk.clean_name(name) != name || is_temporary(name) {
                 return Err(err(ErrorKind::InvalidInput, format!("\"{name}\" is not a valid name")));
@@ -326,7 +360,7 @@ impl Shared {
             return Err(err(ErrorKind::PermissionDenied, "This folder is shared for reading only"));
         }
         let p = self.locate(path)?;
-        if p == self.root {
+        if self.folders.iter().any(|f| f.1 == p) {
             return Err(err(ErrorKind::InvalidInput, "The shared folder itself cannot be changed"));
         }
         Ok(p)
@@ -334,6 +368,10 @@ impl Shared {
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>> {
         let base = dir.trim_end_matches('/');
+        if base.is_empty() && self.folders.len() > 1 {
+            let entry = |(n, _): &(String, PathBuf)| Entry { name: n.clone(), path: format!("/{n}"), is_dir: true, ..Default::default() };
+            return Ok(self.folders.iter().map(entry).collect());
+        }
         let mut l = self.disk.list(&text(&self.locate(dir)?))?;
         l.retain(|e| !is_temporary(&e.name));
         for e in &mut l {

@@ -132,6 +132,12 @@ pub fn disk_kind(path: &str) -> Disk {
         }
     }
     let dev = format!("/sys/dev/block/{}:{}", libc::major(m.dev()), libc::minor(m.dev()));
+    // Virtual disks say that they spin, whatever they are stored on.
+    let vendor = ["device/vendor", "../device/vendor"].iter().find_map(|q| fs::read_to_string(format!("{dev}/{q}")).ok()).unwrap_or_default();
+    let name = fs::canonicalize(&dev).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    if ["/virtio", "/vbd-", "/virtual/"].iter().any(|v| name.contains(v)) || ["Msft", "VMware", "QEMU", "Google", "VBOX"].contains(&vendor.trim()) {
+        return Disk::Solid;
+    }
     // Partitions are folders inside the folder of their disk.
     let flag = ["queue/rotational", "../queue/rotational"].iter().find_map(|q| fs::read_to_string(format!("{dev}/{q}")).ok());
     if flag.is_some_and(|f| f.trim() == "1") { Disk::Spinning } else { Disk::Solid }

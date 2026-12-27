@@ -98,3 +98,16 @@ start_server
 others=$(find "$dir/config" -type f -perm /077)
 [ -z "$others" ] || fail "other users can read $others"
 passed "the code stays the same after a restart and only its owner can read it"
+
+# Remember the server once, then use only its name. The code comes from the input, as if it were typed.
+client() { ZIPLINE_CONFIG=$dir/client timeout 60 "$cli" "$@"; }
+printf '%s\n' "$code" | client add nas "$address" >/dev/null
+client ls nas:/files | grep -F "run.sh" >/dev/null || fail "ls does not show the files"
+mkdir "$dir/by-name"
+client copy nas:/files "$dir/by-name" >/dev/null
+compare "$dir/files" "$dir/by-name/files"
+others=$(find "$dir/client" -type f -name '*.json' -perm /077 -exec grep -lF "$code" {} +) || true
+[ -z "$others" ] || fail "other users can read the code in $others"
+client forget nas >/dev/null
+if client ls nas: >/dev/null 2>&1; then fail "a forgotten server still works"; fi
+passed "connecting once and copying by name"

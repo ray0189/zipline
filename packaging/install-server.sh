@@ -226,9 +226,9 @@ computer reaches it. Whoever has the code can get in, so keep it like a password
 TEXT
 
 if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep '^Status: active' >/dev/null; then
-    printf '\nThe firewall ufw is active. To let other computers in:\n  sudo ufw allow %s/tcp\n' "$port"
+    printf '\nThe firewall ufw is active. To let other computers in:\n  sudo ufw allow %s/tcp\n  sudo ufw allow 47800/udp\n' "$port"
 fi
 if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
     printf '\nThe firewall firewalld is active. To let other computers in:\n'
-    printf '  sudo firewall-cmd --permanent --add-port=%s/tcp\n  sudo firewall-cmd --reload\n' "$port"
+    printf '  sudo firewall-cmd --permanent --add-port=%s/tcp --add-port=47800/udp\n  sudo firewall-cmd --reload\n' "$port"
 fi

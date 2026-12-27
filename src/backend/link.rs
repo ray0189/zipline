@@ -47,6 +47,28 @@ impl Pool {
         Err(last)
     }
 
+    /// Find the computer that belongs to the code at another address in the local network.
+    fn look_around(&mut self) -> Option<(Wire, bool)> {
+        let local = |a: std::net::SocketAddr| match a.ip() {
+            std::net::IpAddr::V4(a) => a.is_private() || a.is_link_local(),
+            _ => false,
+        };
+        let known = (self.host.as_str(), self.port).to_socket_addrs().ok();
+        // Servers on the internet do not move into the local network.
+        if known.is_some_and(|mut a| !a.any(local)) {
+            return None;
+        }
+        let before = (self.host.clone(), self.port);
+        for f in discover::search().into_iter().take(16) {
+            (self.host, self.port) = (f.address.to_string(), f.port);
+            if let Ok(r) = self.dial() {
+                return Some(r);
+            }
+        }
+        (self.host, self.port) = before;
+        None
+    }
+
     fn take(&self) -> Result<Wire> {
         let mut idle = self.idle.lock().unwrap();
         idle.retain(|(_, since)| since.elapsed() < FRESH);
@@ -105,7 +127,11 @@ impl Link {
             idle: Default::default(),
             windows: true,
         };
-        let (w, windows) = pool.dial()?;
+        let (w, windows) = match pool.dial() {
+            Ok(r) => r,
+            // Addresses in home networks change now and then. The code shows which computer is the right one.
+            Err(e) => pool.look_around().ok_or(e)?,
+        };
         pool.windows = windows;
         pool.give_back(w);
         Ok(Self(Arc::new(pool)))

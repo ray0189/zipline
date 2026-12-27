@@ -48,8 +48,9 @@ impl Backend for Local {
     fn caps(&self, path: &str) -> Caps {
         let disk = os::disk_kind(path);
         Caps {
-            ranged_read: disk != Disk::Spinning,
-            parallel_write: disk != Disk::Spinning,
+            // Even where parts are not faster, they let an interrupted transfer continue.
+            ranged_read: true,
+            parallel_write: true,
             part_size: 16 * MB,
             workers: if disk == Disk::Spinning { 2 } else { 16 },
             keeps_mtime: true,
