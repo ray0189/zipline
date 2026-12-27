@@ -111,3 +111,16 @@ others=$(find "$dir/client" -type f -name '*.json' -perm /077 -exec grep -lF "$c
 client forget nas >/dev/null
 if client ls nas: >/dev/null 2>&1; then fail "a forgotten server still works"; fi
 passed "connecting once and copying by name"
+
+# Found by broadcast, without an address. This needs a server that listens to the network.
+stop_server
+"$cli" share "$dir/share" --port "$port" >"$dir/server.txt" 2>&1 &
+server=$!
+found=
+for _ in $(seq 1 10); do
+    found=$(client find)
+    if [[ $found == *":$port"* ]]; then break; fi
+    sleep 0.5
+done
+[[ $found == *":$port"* ]] || fail "the server was not found in the network: $found"
+passed "finding a computer in the network"
