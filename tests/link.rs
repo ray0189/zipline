@@ -153,13 +153,21 @@ fn nothing_outside_the_shared_folder_can_be_reached() {
     write(d.at("secret.txt"), b"secret");
     write(d.at("shared/ok.txt"), b"ok");
     write(d.at("outside/x.txt"), b"x");
-    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.at("shared").join("junction")).arg(d.at("outside")).output().unwrap();
-    assert!(made.status.success());
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.at("shared").join("junction")).arg(d.at("outside")).output().unwrap().status.success();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(d.at("outside"), d.at("shared/junction")).is_ok();
+    assert!(made);
     let (_s, l) = d.share(true);
     let read = |p: &str| l.open_read(p, 0, u64::MAX).map(|mut r| r.read_to_end(&mut vec![]).unwrap());
     assert_eq!(read("/ok.txt").unwrap(), 2);
     let absolute = text(d.at("secret.txt"));
-    for p in ["/../secret.txt", r"/..\secret.txt", "/./../secret.txt", "/ok.txt:stream", "/junction/x.txt", "/CON", "/.. /secret.txt", "/ok.txt.", &absolute, &format!("/{absolute}")] {
+    let drive = format!("/{absolute}");
+    let mut paths = vec!["/../secret.txt", "/./../secret.txt", "/junction/x.txt", "/junction/../../secret.txt"];
+    if cfg!(windows) {
+        paths.extend([r"/..\secret.txt", "/ok.txt:stream", "/CON", "/.. /secret.txt", "/ok.txt.", &absolute, &drive]);
+    }
+    for p in paths {
         assert!(read(p).is_err(), "read {p}");
         assert!(l.remove_file(p).is_err(), "remove {p}");
         assert!(l.hash_range(p, 0, 9).unwrap().is_err(), "hash {p}");
@@ -167,12 +175,13 @@ fn nothing_outside_the_shared_folder_can_be_reached() {
         let meta = Entry { size: 1, ..Default::default() };
         assert!(l.create(p, &meta, 1, true).is_err(), "create {p}");
         assert!(l.get_many(&[p.into()]).unwrap()[0].is_err(), "get {p}");
-        assert!(l.put_many(&[NewContents { path: p, mtime: None, data: b"evil", replace: true }], false).unwrap()[0].is_err(), "put {p}");
+        assert!(l.put_many(&[NewContents { path: p, mtime: None, mode: None, data: b"evil", replace: true }], false).unwrap()[0].is_err(), "put {p}");
     }
     assert!(l.list("/..").is_err() && l.list("/junction").is_err());
     assert!(l.remove_empty_dir("/").is_err());
     assert_eq!(fs::read(d.at("secret.txt")).unwrap(), b"secret");
     assert_eq!(fs::read_dir(d.at("outside")).unwrap().count(), 1);
+    #[cfg(windows)]
     fs::remove_dir(d.at("shared/junction")).unwrap();
 }
 
@@ -185,7 +194,7 @@ fn read_only_means_read_only() {
     assert!(l.remove_file("/a.txt").is_err());
     assert!(l.mkdir("/new").is_err());
     assert!(l.create("/a.txt", &Entry::default(), 1, true).is_err());
-    assert!(l.put_many(&[NewContents { path: "/a.txt", mtime: None, data: b"x", replace: true }], false).unwrap()[0].is_err());
+    assert!(l.put_many(&[NewContents { path: "/a.txt", mtime: None, mode: None, data: b"x", replace: true }], false).unwrap()[0].is_err());
     assert_eq!(fs::read(d.at("shared/a.txt")).unwrap(), b"mine");
 }
 
@@ -196,13 +205,15 @@ struct Between {
     bytes: Arc<AtomicU64>,
     open: Arc<Mutex<Vec<TcpStream>>>,
     refuse: Arc<AtomicBool>,
+    /// Bytes per second for each connection and direction. 0 is as fast as possible.
+    speed: Arc<AtomicU64>,
 }
 
 impl Between {
     fn new(to: std::net::SocketAddr) -> Self {
         let listener = TcpListener::bind((HERE, 0)).unwrap();
-        let b = Between { port: listener.local_addr().unwrap().port(), seen: Default::default(), bytes: Default::default(), open: Default::default(), refuse: Default::default() };
-        let (seen, bytes, open, refuse) = (b.seen.clone(), b.bytes.clone(), b.open.clone(), b.refuse.clone());
+        let b = Between { port: listener.local_addr().unwrap().port(), seen: Default::default(), bytes: Default::default(), open: Default::default(), refuse: Default::default(), speed: Default::default() };
+        let (seen, bytes, open, refuse, speed) = (b.seen.clone(), b.bytes.clone(), b.open.clone(), b.refuse.clone(), b.speed.clone());
         std::thread::spawn(move || {
             for c in listener.incoming().flatten() {
                 if refuse.load(Relaxed) {
@@ -211,7 +222,7 @@ impl Between {
                 let s = TcpStream::connect(to).unwrap();
                 open.lock().unwrap().extend([c.try_clone().unwrap(), s.try_clone().unwrap()]);
                 for (mut a, mut b) in [(c.try_clone().unwrap(), s.try_clone().unwrap()), (s, c)] {
-                    let (seen, bytes) = (seen.clone(), bytes.clone());
+                    let (seen, bytes, speed) = (seen.clone(), bytes.clone(), speed.clone());
                     std::thread::spawn(move || {
                         let mut buf = vec![0; 1 << 16];
                         while let Ok(n) = a.read(&mut buf) {
@@ -219,6 +230,9 @@ impl Between {
                                 break;
                             }
                             bytes.fetch_add(n as u64, Relaxed);
+                            if let speed @ 1.. = speed.load(Relaxed) {
+                                std::thread::sleep(Duration::from_secs_f64(n as f64 / speed as f64));
+                            }
                             let mut s = seen.lock().unwrap();
                             if s.len() < 2_000_000 {
                                 s.extend_from_slice(&buf[..n]);
@@ -360,14 +374,14 @@ fn impossible_dates_and_names_do_no_harm() {
     let (_s, l) = d.share(true);
     for (i, t) in [i64::MAX, i64::MIN, 253_402_300_799].into_iter().enumerate() {
         let p = format!("/{i}.txt");
-        l.put_many(&[NewContents { path: &p, mtime: Some(t), data: b"x", replace: true }], true).unwrap().remove(0).unwrap();
+        l.put_many(&[NewContents { path: &p, mtime: Some(t), mode: None, data: b"x", replace: true }], true).unwrap().remove(0).unwrap();
         let up = l.create(&format!("/{i}.bin"), &Entry { size: 3, mtime: Some(t), ..Default::default() }, 1, true).unwrap();
         up.write_part(0, 0, 3, &mut &b"abc"[..]).unwrap();
         up.finish().unwrap();
         assert_eq!(fs::read(d.at(&format!("shared/{i}.bin"))).unwrap(), b"abc");
     }
     assert_eq!(l.list("/").unwrap().len(), 6);
-    assert!(l.put_many(&[NewContents { path: "/.a.12345678.ZIPLINE-LIST", mtime: None, data: b"x", replace: true }], false).unwrap()[0].is_err());
+    assert!(l.put_many(&[NewContents { path: "/.a.12345678.ZIPLINE-LIST", mtime: None, mode: None, data: b"x", replace: true }], false).unwrap()[0].is_err());
     assert!(l.create("/big", &Entry { size: 30 << 30, size_unknown: true, ..Default::default() }, 1, true).is_err());
 }
 
@@ -376,7 +390,7 @@ fn files_of_others_are_not_overwritten() {
     let d = Dirs::new("theirs");
     write(d.at("shared/a.txt"), b"theirs");
     let (_s, l) = d.share(true);
-    let new = |replace| l.put_many(&[NewContents { path: "/a.txt", mtime: None, data: b"mine", replace }], false).unwrap().remove(0);
+    let new = |replace| l.put_many(&[NewContents { path: "/a.txt", mtime: None, mode: None, data: b"mine", replace }], false).unwrap().remove(0);
     let big = |replace| {
         let up = l.create("/a.txt", &Entry { size: 4, ..Default::default() }, 1, replace).unwrap();
         up.write_part(0, 0, 4, &mut &b"mine"[..]).unwrap();
@@ -437,4 +451,44 @@ fn sharing_can_restart_at_once_and_the_speed_limit_is_met() {
     good(&j);
     let secs = j.elapsed().as_secs_f64();
     assert!((1.0..3.5).contains(&secs), "{secs}");
+}
+
+/// Lines like those of a log file.
+fn lines(n: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n + 100);
+    let mut i = 0u32;
+    while v.len() < n {
+        i = i.wrapping_add(1);
+        writeln!(v, "2026-12-27 12:{:02}:{:02} request {} took {} ms and was answered", i / 60 % 60, i % 60, i.wrapping_mul(2654435761), i % 977).unwrap();
+    }
+    v
+}
+
+#[test]
+fn slow_networks_carry_less() {
+    let d = Dirs::new("slow");
+    write(d.at("src/server.log"), &lines(60_000_000));
+    write(d.at("src/photos.zip"), &noise(40_000_000, 8));
+    // The kind of contents changes in the middle.
+    write(d.at("src/mixed.tar"), &[noise(20_000_000, 9), lines(20_000_000), noise(5, 1)].concat());
+    for i in 0..300 {
+        write(d.at(&format!("src/pages/{i}.html")), &lines(6000 + i));
+    }
+    let code = new_code();
+    let s = Server::start(&d.at("shared"), true, &code, HERE, 0).unwrap();
+    let mid = Between::new(s.addr);
+    mid.speed.store(5_000_000, Relaxed);
+    let l: Store = Arc::new(Link::connect("127.0.0.1", mid.port, &code).unwrap());
+    let here: Store = Arc::new(Local::new(None));
+    for (src, from, dst, to) in [(here.clone(), text(d.at("src")), l.clone(), "/".to_string()), (l.clone(), "/".into(), here.clone(), text(d.at("back")))] {
+        let before = mid.bytes.load(Relaxed);
+        let j = copy(src, &from, dst, &to, Options { verify: true, ..Default::default() });
+        good(&j);
+        // 60 MB cannot get smaller, and the other 82 MB should.
+        let sent = (mid.bytes.load(Relaxed) - before) / 1_000_000;
+        println!("{sent} MB sent in {:.1} s", j.elapsed().as_secs_f64());
+        assert!((60..115).contains(&sent), "{sent} MB");
+    }
+    assert_same(&d.at("src"), &d.at("shared"));
+    assert_same(&d.at("src"), &d.at("back"));
 }

@@ -3,16 +3,15 @@
 //! The parts go into a temporary file next to the target. A list beside it records the checksum of
 //! every part that is complete. A later attempt for the same file checks those parts and keeps them.
 
-use super::copy::{Buffer, PAGE, set_end};
-use super::local::{from_unix, publish, set_sparse};
+use super::copy::{Buffer, PAGE};
+use super::local::from_unix;
 use super::*;
+use crate::os::{self, publish, set_end, set_sparse};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
 const MAGIC: &[u8; 8] = b"ZLPARTS1";
 const HEAD: usize = 32;
@@ -25,6 +24,7 @@ pub struct PartFile {
     /// `None` until the end if the source did not say.
     size: Option<u64>,
     mtime: Option<i64>,
+    mode: Option<u32>,
     replace: bool,
     /// The open list, which nobody else can open meanwhile. `None` once the upload has ended.
     state: Mutex<Option<State>>,
@@ -46,13 +46,12 @@ pub fn is_temporary(name: &str) -> bool {
 impl PartFile {
     pub fn open(dst: &Path, meta: &Entry, parts: usize, replace: bool) -> Result<Self> {
         let name = dst.file_name().unwrap_or_default().to_string_lossy();
-        let short: String = name.chars().take(60).collect();
+        let short = shorten(&name);
         let id = &blake3::hash(name.to_lowercase().as_bytes()).to_hex()[..8];
         let tmp = dst.with_file_name(format!(".{short}.{id}.zipline-part"));
         let list = dst.with_file_name(format!(".{short}.{id}.zipline-list"));
-        const SHARING_VIOLATION: i32 = 32;
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(&list).map_err(|e| {
-            if e.raw_os_error() == Some(SHARING_VIOLATION) { io::Error::new(ErrorKind::ResourceBusy, "Another transfer is writing this file right now") } else { e }
+        let mut file = os::open_alone(&list).map_err(|e| {
+            if e.kind() == ErrorKind::ResourceBusy { io::Error::new(e.kind(), "Another transfer is writing this file right now") } else { e }
         })?;
         let mut head = [0; HEAD];
         head[..8].copy_from_slice(MAGIC);
@@ -82,9 +81,11 @@ impl PartFile {
             file.rewind()?;
             file.write_all(&head)?;
         }
-        let up = Self { tmp, list, dst: dst.into(), size: (!meta.size_unknown).then_some(meta.size), mtime: meta.mtime, replace, state: Mutex::new(Some(State { file, parts: found })) };
+        let up = Self { tmp, list, dst: dst.into(), size: (!meta.size_unknown).then_some(meta.size), mtime: meta.mtime, mode: meta.mode, replace, state: Mutex::new(Some(State { file, parts: found })) };
         if !same {
-            let r = File::create(&up.tmp).and_then(|f| {
+            // A file from an earlier attempt could have other permissions.
+            let _ = fs::remove_file(&up.tmp);
+            let r = os::new_file(meta.mode).create_new(true).open(&up.tmp).and_then(|f| {
                 // Without this, NTFS writes zeros up to the offset of every part that lands early.
                 set_sparse(&f, true);
                 f.set_len(meta.size)
@@ -96,6 +97,18 @@ impl PartFile {
         }
         Ok(up)
     }
+}
+
+/// Remove the files of an upload and let go of its list. Windows can only remove the list once it is
+/// closed. Elsewhere it must stay locked until then, or these could be the files of the next upload.
+fn end(state: &mut Option<State>, files: &[&Path]) {
+    if cfg!(windows) {
+        *state = None;
+    }
+    for f in files {
+        let _ = fs::remove_file(f);
+    }
+    *state = None;
 }
 
 fn ended() -> anyhow::Error {
@@ -118,15 +131,14 @@ impl Upload for PartFile {
             return Err(err(ErrorKind::InvalidInput, "This part lies outside of the file"));
         }
         // Each part has its own handle: Windows serialises requests on a shared one.
-        // Going past the file cache makes writing three times faster here. It needs whole pages, so
+        // On Windows, going past the file cache makes writing three times faster here. It needs whole pages, so
         // only the last part of the file may end in the middle of one.
         let page = PAGE as u64;
         let last = self.size == Some(offset.wrapping_add(len));
         let direct = offset % page == 0 && self.size.is_some() && (last || len % page == 0);
-        let open = |flags| OpenOptions::new().write(true).custom_flags(flags).open(&self.tmp);
-        let (f, direct) = match direct.then(|| open(FILE_FLAG_NO_BUFFERING)) {
-            Some(Ok(f)) => (f, true),
-            _ => (open(0)?, false),
+        let (f, direct) = match direct.then(|| os::open_uncached(&self.tmp)).flatten() {
+            Some(f) => (f, true),
+            None => (File::options().write(true).open(&self.tmp)?, false),
         };
         let mut hasher = blake3::Hasher::new();
         let mut buf = Buffer::new(1 << 20);
@@ -147,7 +159,7 @@ impl Upload for PartFile {
             buf[n..end].fill(0);
             let mut at = 0;
             while at < end {
-                at += f.seek_write(&buf[at..end], offset + done + at as u64)?;
+                at += os::write_at(&f, &buf[at..end], offset + done + at as u64)?;
             }
             done += n as u64;
         }
@@ -176,7 +188,7 @@ impl Upload for PartFile {
         if parts.is_empty() || covered.is_none() || self.size.is_some_and(|s| covered != Some(s)) {
             return Err(err(ErrorKind::InvalidData, "Some parts of the file are missing"));
         }
-        let f = OpenOptions::new().write(true).open(&self.tmp)?;
+        let f = File::options().write(true).open(&self.tmp)?;
         set_sparse(&f, false);
         if let Some(size) = self.size {
             // Uncached writes end with a whole page.
@@ -186,16 +198,15 @@ impl Upload for PartFile {
             f.set_modified(t)?;
         }
         drop(f);
-        publish(&self.tmp, &self.dst, self.replace)?;
-        *state = None;
-        let _ = fs::remove_file(&self.list);
+        publish(&self.tmp, &self.dst, self.replace, self.mode)?;
+        end(&mut state, &[&self.list]);
         Ok(())
     }
 
     fn abort(&self) {
-        if self.state.lock().unwrap().take().is_some() {
-            let _ = fs::remove_file(&self.tmp);
-            let _ = fs::remove_file(&self.list);
+        let mut state = self.state.lock().unwrap();
+        if state.is_some() {
+            end(&mut state, &[&self.tmp, &self.list]);
         }
     }
 

@@ -1,11 +1,13 @@
-//! Saved connections and settings. Passwords are kept in the Windows Credential Manager.
+//! Saved connections and settings. Passwords are kept in the Windows Credential Manager, and on Linux in
+//! a file that only the user can read.
 
 use crate::backend::{Store, ftp, link::Link, http::Http, local, s3::S3, sftp, webdav::WebDav};
+use crate::os;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
-use windows_sys::Win32::Security::Credentials::*;
+pub use crate::os::{delete_password, load_password, save_password};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Kind {
@@ -22,7 +24,11 @@ pub enum Kind {
 }
 
 impl Kind {
+    #[cfg(windows)]
     pub const ALL: [Kind; 9] = [Kind::Zipline, Kind::Sftp, Kind::Smb, Kind::S3, Kind::WebDav, Kind::Http, Kind::Ftp, Kind::Ftps, Kind::FtpsImplicit];
+    /// Linux mounts Windows shares as folders.
+    #[cfg(not(windows))]
+    pub const ALL: [Kind; 8] = [Kind::Zipline, Kind::Sftp, Kind::S3, Kind::WebDav, Kind::Http, Kind::Ftp, Kind::Ftps, Kind::FtpsImplicit];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -121,13 +127,14 @@ impl Profile {
                 let login = ftp::Login { host: host.into(), port, user: user.into(), password: password.into(), tls: mode, accept_any_cert: tls };
                 Arc::new(ftp::Ftp::connect(login, path)?)
             }
+            Kind::Smb if cfg!(not(windows)) => bail!("Mount the Windows share as a folder first, then open that folder"),
             Kind::Smb => {
                 let share = format!(r"\\{}", host.replace('/', "\\").trim_matches('\\'));
                 if share[2..].split('\\').count() < 2 {
                     bail!(r"Enter the server and the share, for example \\nas\photos");
                 }
                 if !user.is_empty() {
-                    local::connect_share(&share, user, password)?;
+                    os::connect_share(&share, user, password)?;
                 }
                 std::fs::read_dir(&share)?;
                 Arc::new(local::Local::new(Some(share)))
@@ -170,7 +177,7 @@ pub fn config_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("ZIPLINE_CONFIG") {
         return d.into();
     }
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Zipline")
+    os::config_dir()
 }
 
 impl Settings {
@@ -186,44 +193,4 @@ impl Settings {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         Ok(std::fs::rename(tmp, dir.join("settings.json"))?)
     }
-}
-
-fn target(id: &str) -> Vec<u16> {
-    local::wide(format!("Zipline:{id}"))
-}
-
-pub fn save_password(id: &str, user: &str, password: &str) -> Result<()> {
-    let (mut t, mut u, mut blob) = (target(id), local::wide(user), password.as_bytes().to_vec());
-    let cred = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: t.as_mut_ptr(),
-        UserName: u.as_mut_ptr(),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        ..Default::default()
-    };
-    if unsafe { CredWriteW(&cred, 0) } == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-pub fn load_password(id: &str) -> Option<String> {
-    let mut cred = std::ptr::null_mut();
-    if unsafe { CredReadW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } == 0 {
-        return None;
-    }
-    // SAFETY: CredReadW succeeded, so `cred` points to a credential that we free afterwards.
-    unsafe {
-        let c = &*cred;
-        let bytes = if c.CredentialBlobSize == 0 { &[] } else { std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize) };
-        let s = String::from_utf8(bytes.to_vec()).ok();
-        CredFree(cred as _);
-        s
-    }
-}
-
-pub fn delete_password(id: &str) {
-    unsafe { CredDeleteW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0) };
 }

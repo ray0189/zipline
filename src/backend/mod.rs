@@ -29,6 +29,8 @@ pub struct Entry {
     pub size_unknown: bool,
     /// Last modification, in seconds since the Unix epoch.
     pub mtime: Option<i64>,
+    /// Who may read, write and run the file, as on Unix. Windows and some servers do not say.
+    pub mode: Option<u32>,
 }
 
 /// What a backend can do for files under a given path. The engine plans around this.
@@ -52,6 +54,8 @@ pub struct Caps {
 pub struct NewContents<'a> {
     pub path: &'a str,
     pub mtime: Option<i64>,
+    /// See [`Entry::mode`].
+    pub mode: Option<u32>,
     pub data: &'a [u8],
     /// Something may be there already and is to be replaced.
     pub replace: bool,
@@ -86,7 +90,7 @@ pub trait Backend: Send + Sync {
     /// Start writing a file in `parts` parts. Nothing shows up under `path` before `finish`.
     /// Without `replace`, finishing fails if something is there by then, where the server allows that.
     fn create(&self, path: &str, meta: &Entry, parts: usize, replace: bool) -> Result<Box<dyn Upload>>;
-    /// Files have a Windows path, so [`copy`] can work on them directly.
+    /// Files have a local path, so [`copy`] can work on them directly.
     fn is_local(&self) -> bool {
         false
     }
@@ -106,7 +110,7 @@ pub trait Backend: Send + Sync {
     /// Write several small files. With `check`, each is read back and compared.
     fn put_many(&self, files: &[NewContents], check: bool) -> Result<Vec<Result<()>>> {
         let write = |f: &NewContents| {
-            let meta = Entry { size: f.data.len() as u64, mtime: f.mtime, ..Default::default() };
+            let meta = Entry { size: f.data.len() as u64, mtime: f.mtime, mode: f.mode, ..Default::default() };
             let up = self.create(f.path, &meta, 1, f.replace)?;
             up.write_part(0, 0, meta.size, &mut &f.data[..]).and_then(|_| up.finish()).inspect_err(|_| up.abort())?;
             if check && self.get_many(&[f.path.into()])?.remove(0)? != f.data {
@@ -185,11 +189,16 @@ pub fn unix_parent(path: &str) -> Option<String> {
     Some(if i == 0 { "/".into() } else { p[..i].into() })
 }
 
+/// The start of a name, so that something can be added without making it too long. Linux counts bytes.
+fn shorten(name: &str) -> String {
+    let mut n = 0;
+    name.chars().take(60).take_while(|c| (n += c.len_utf8(), n <= 180).1).collect()
+}
+
 /// Name for the temporary file that sits next to `name` until a transfer is complete.
 pub fn temp_name(name: &str) -> String {
     use std::hash::{BuildHasher, RandomState};
-    let short: String = name.chars().take(60).collect();
-    format!(".{short}.{:08x}.zipline-part", RandomState::new().hash_one(name) as u32)
+    format!(".{}.{:08x}.zipline-part", shorten(name), RandomState::new().hash_one(name) as u32)
 }
 
 /// Fill `buf` as far as possible; a short count means end of file.

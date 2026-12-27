@@ -2,6 +2,7 @@
 //! splits large files into parts, all fed from one queue.
 
 use crate::backend::{Backend, Entry, NewContents, Store, Upload, is_permanent, local, unix_join};
+use crate::os;
 use crate::link::{BUNDLE_BYTES, BUNDLE_FILES};
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,6 @@ use std::io::{self, ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 
 /// What to do when a different file with the same name is already there.
 /// Files that are already identical are always skipped.
@@ -202,7 +202,7 @@ impl Job {
             bail!("Choose something to copy first");
         }
         if dst.is_local() && dst_dir.is_empty() {
-            bail!("Open a folder on the right side first");
+            bail!("Open a destination folder first");
         }
         if src.id() == dst.id() {
             let nocase = dst.caps(&dst_dir).ignores_case;
@@ -391,7 +391,7 @@ impl Job {
     fn run(&self) {
         self.set_state(State::Running);
         // Keeps the computer from going to sleep in the middle of a transfer.
-        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        os::stay_awake(true);
         {
             let mut q = self.queue.lock().unwrap();
             match &self.retry {
@@ -450,7 +450,7 @@ impl Job {
         }
         self.active.lock().unwrap().clear();
         self.scanning.store(false, Relaxed);
-        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        os::stay_awake(false);
     }
 
     fn work(&self, scanners: usize) {
@@ -724,7 +724,7 @@ impl Job {
             && let Ok(now) = self.src.stat(&src.path)
         {
             self.count.bytes.fetch_add(now.size.wrapping_sub(src.size), Relaxed);
-            (src.size, src.mtime) = (now.size, now.mtime.or(src.mtime));
+            (src.size, src.mtime, src.mode) = (now.size, now.mtime.or(src.mtime), now.mode.or(src.mode));
         }
         if !task.replace
             && self.dst.caps(&task.dst).keeps_mtime
@@ -818,7 +818,7 @@ impl Job {
                 *d = Err(anyhow!("The file changed while it was being copied"));
             }
         }
-        let files: Vec<_> = tasks.iter().zip(&data).filter_map(|(t, d)| Some(NewContents { path: &t.dst, mtime: t.src.mtime, data: d.as_ref().ok()?, replace: t.replace })).collect();
+        let files: Vec<_> = tasks.iter().zip(&data).filter_map(|(t, d)| Some(NewContents { path: &t.dst, mtime: t.src.mtime, mode: t.src.mode, data: d.as_ref().ok()?, replace: t.replace })).collect();
         if !self.may_continue(0) {
             bail!(CANCELLED);
         }
@@ -1002,11 +1002,11 @@ impl Job {
         Ok(())
     }
 
-    /// Both sides are Windows paths: local disks or network shares.
+    /// Both sides are paths of this computer: local disks or network shares.
     fn copy_local(&self, task: &mut FileTask, active: u64) -> Result<()> {
         let (from, to) = (&task.src.path.clone(), &task.dst.clone());
         // On the same volume, moving is just a rename.
-        if self.opts.move_files && (task.replace || !std::path::Path::new(to).exists()) && std::fs::rename(from, to).is_ok() {
+        if self.opts.move_files && os::publish(from.as_ref(), to.as_ref(), task.replace, task.src.mode).is_ok() {
             self.advance(active, task.src.size as i64);
             return Ok(());
         }
@@ -1037,7 +1037,7 @@ impl Job {
                 self.confirm(copy == h, &FileTask { dst: tmp.clone(), ..task.clone() })?;
             }
             if tmp != *to {
-                local::publish(tmp.as_ref(), to.as_ref(), task.replace)?;
+                os::publish(tmp.as_ref(), to.as_ref(), task.replace, task.src.mode)?;
             }
             published = true;
             self.remove_source(task)
@@ -1073,6 +1073,16 @@ impl crate::backend::copy::Watch for LocalWatch<'_> {
             h.update(data);
         }
         Ok(())
+    }
+
+    fn needs_data(&self) -> bool {
+        self.hasher.is_some()
+    }
+
+    fn unseen(&mut self, len: u64) -> io::Result<()> {
+        self.done += len;
+        self.job.advance(self.active, len as i64);
+        if self.job.may_continue(len) { Ok(()) } else { Err(io::Error::other(CANCELLED)) }
     }
 }
 
@@ -1128,6 +1138,7 @@ pub fn find(store: &dyn Backend, path: &str) -> Result<Entry> {
             is_dir: m.is_dir(),
             size: if m.is_file() { m.len() } else { 0 },
             mtime: m.modified().ok().map(local::unix_secs),
+            mode: os::mode(&m),
             ..Default::default()
         });
     }

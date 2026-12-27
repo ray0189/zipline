@@ -175,6 +175,7 @@ fn to_entry(dir: &str, f: &FtpFile, exact_time: bool) -> Option<Entry> {
         size: if f.is_directory() { 0 } else { f.size() as u64 },
         size_unknown: false,
         // `LIST` rounds to minutes in an unknown time zone, which is useless for comparisons.
+        mode: None,
         mtime: exact_time.then(|| local::unix_secs(f.modified())),
     })
 }

@@ -5,6 +5,7 @@
 //!   (`NNpsk0`, X25519, AES-256-GCM, SHA-256). Both sides prove that they know the pairing code.
 //! * On top runs a simple exchange: the client sends a [`Request`], the server a [`Reply`].
 //!   File contents follow as raw blocks.
+//! * Contents are compressed when that is quicker than sending them as they are.
 //! * Many small files travel in one request, large files in parts that survive a lost connection.
 
 pub mod server;
@@ -14,10 +15,10 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47800;
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const MAGIC: &[u8; 7] = b"ZIPLINE";
 const PATTERN: &str = "Noise_NNpsk0_25519_AESGCM_SHA256";
 /// Largest encrypted message of the Noise protocol, and the contents that fit in it.
@@ -48,7 +49,7 @@ const CODE_LEN: usize = 20;
 /// A new pairing code with 100 random bits, too many to guess even with a recording of the traffic.
 pub fn new_code() -> String {
     let mut raw = [0u8; CODE_LEN];
-    getrandom::fill(&mut raw).expect("Windows provides random numbers");
+    getrandom::fill(&mut raw).expect("the system provides random numbers");
     let c: Vec<u8> = raw.iter().map(|b| ALPHABET[(b % 32) as usize]).collect();
     c.chunks(5).map(|g| std::str::from_utf8(g).unwrap()).collect::<Vec<_>>().join("-")
 }
@@ -71,6 +72,7 @@ pub(crate) struct NewFile {
     pub path: String,
     pub size: u64,
     pub mtime: Option<i64>,
+    pub mode: Option<u32>,
     /// The size is not known before the end. `size` is 0.
     pub unknown: bool,
     /// Something may be there already and is to be replaced.
@@ -109,7 +111,7 @@ pub(crate) enum Request {
 pub(crate) enum Reply {
     Done,
     Error { kind: String, message: String },
-    Hello { name: String },
+    Hello { name: String, windows: bool },
     Entries(Vec<Entry>),
     Hash(String),
     Files(Vec<Result<u64, String>>),
@@ -157,6 +159,7 @@ pub(crate) struct Wire {
     text: Vec<u8>,
     /// Encrypted, waiting to be sent.
     sealed: Vec<u8>,
+    pace: Pace,
 }
 
 fn read_handshake(r: &mut impl Read) -> io::Result<[u8; HANDSHAKE]> {
@@ -217,6 +220,7 @@ impl Wire {
             at: 0,
             text: Vec::with_capacity(PLAIN),
             sealed: Vec::with_capacity(SEND + FRAME + 2),
+            pace: Pace::default(),
         })
     }
 
@@ -262,7 +266,9 @@ impl Wire {
     }
 
     fn send(&mut self) -> io::Result<()> {
+        let start = Instant::now();
         self.tcp.get_mut().write_all(&self.sealed)?;
+        self.pace.sent(self.sealed.len(), start.elapsed());
         self.sealed.clear();
         Ok(())
     }
@@ -291,6 +297,16 @@ impl Wire {
         Ok(u32::from_le_bytes(b))
     }
 
+    fn put_block(&mut self, data: &[u8]) -> io::Result<()> {
+        let pressed = self.pace.press(data);
+        let r = match &pressed {
+            Some(p) => self.write_all(&(p.len() as u32 | PRESSED).to_le_bytes()).and_then(|_| self.write_all(p)),
+            None => self.write_all(&(data.len() as u32).to_le_bytes()).and_then(|_| self.write_all(data)),
+        };
+        self.pace.spare = pressed.unwrap_or_default();
+        r
+    }
+
     /// Send everything from `src` as blocks. An error of `src` is passed on to the other side and
     /// returned as the inner result; the connection stays usable.
     pub fn put_blocks(&mut self, src: &mut dyn Read) -> Result<Result<()>> {
@@ -302,8 +318,7 @@ impl Wire {
                     return Ok(Ok(()));
                 }
                 Ok(n) => {
-                    self.write_all(&(n as u32).to_le_bytes())?;
-                    self.write_all(&buf[..n])?;
+                    self.put_block(&buf[..n])?;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
@@ -319,6 +334,58 @@ impl Wire {
 
 /// Block length that says "an error message follows instead".
 const FAILED: u32 = u32::MAX;
+/// Bit in the block length that says "compressed".
+const PRESSED: u32 = 1 << 30;
+
+/// Decides for one connection whether compressing pays off, by measuring both ways.
+#[derive(Default)]
+struct Pace {
+    /// Seconds the network takes per byte. Close to zero while it accepts everything at once.
+    network: f64,
+    /// Seconds compressing takes per byte, and what is left of each byte. Both from the last try.
+    work: f64,
+    ratio: f64,
+    blocks: u32,
+    /// Kept to avoid allocating.
+    spare: Vec<u8>,
+}
+
+impl Pace {
+    /// The contents can change in the middle of a file, so try again after this many blocks.
+    const TRY_EVERY: u32 = 16;
+
+    fn sent(&mut self, bytes: usize, time: Duration) {
+        // Small messages say little about the speed.
+        if bytes >= SEND / 4 {
+            self.network += (time.as_secs_f64() / bytes as f64 - self.network) * 0.2;
+        }
+    }
+
+    fn pays_off(&self) -> bool {
+        self.work + self.ratio * self.network < self.network * 0.95
+    }
+
+    /// The compressed block, if it should be sent instead.
+    fn press(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        let test = self.blocks.is_multiple_of(Self::TRY_EVERY);
+        self.blocks = self.blocks.wrapping_add(1);
+        if data.len() < 512 || !test && !self.pays_off() {
+            return None;
+        }
+        let start = Instant::now();
+        let mut out = std::mem::take(&mut self.spare);
+        out.resize(lz4_flex::block::get_maximum_output_size(data.len()), 0);
+        let n = lz4_flex::block::compress_into(data, &mut out).unwrap_or(data.len());
+        out.truncate(n);
+        self.work = start.elapsed().as_secs_f64() / data.len() as f64;
+        self.ratio = n as f64 / data.len() as f64;
+        if n < data.len() && self.pays_off() {
+            return Some(out);
+        }
+        self.spare = out;
+        None
+    }
+}
 
 impl Read for Wire {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
@@ -395,12 +462,15 @@ pub(crate) struct Blocks<W: std::borrow::BorrowMut<Wire>> {
     wire: W,
     /// Left of the current block.
     left: usize,
+    /// The current block if it came compressed, and how much of it has been read.
+    block: Vec<u8>,
+    at: usize,
     done: bool,
 }
 
 impl<W: std::borrow::BorrowMut<Wire>> Blocks<W> {
     pub fn new(wire: W) -> Self {
-        Self { wire, left: 0, done: false }
+        Self { wire, left: 0, block: vec![], at: 0, done: false }
     }
 
     pub fn done(&self) -> bool {
@@ -408,7 +478,7 @@ impl<W: std::borrow::BorrowMut<Wire>> Blocks<W> {
     }
 
     /// Skip whatever is left, so that the next message can be read.
-    fn drain(&mut self) -> io::Result<()> {
+    pub fn drain(&mut self) -> io::Result<()> {
         let mut buf = vec![0; 64 << 10];
         while !self.done {
             match self.read(&mut buf) {
@@ -426,7 +496,7 @@ impl<W: std::borrow::BorrowMut<Wire>> Read for Blocks<W> {
             return Ok(0);
         }
         let w = self.wire.borrow_mut();
-        if self.left == 0 {
+        if self.at == self.block.len() && self.left == 0 {
             match w.number()? {
                 0 => {
                     self.done = true;
@@ -441,9 +511,26 @@ impl<W: std::borrow::BorrowMut<Wire>> Read for Blocks<W> {
                         _ => io::Error::other("The other side could not read the file"),
                     });
                 }
+                n if n & PRESSED != 0 && (n ^ PRESSED) as usize <= BLOCK => {
+                    let mut packed = vec![0; (n ^ PRESSED) as usize];
+                    w.read_exact(&mut packed)?;
+                    self.block.resize(BLOCK, 0);
+                    self.at = 0;
+                    let n = lz4_flex::block::decompress_into(&packed, &mut self.block).unwrap_or(0);
+                    self.block.truncate(n);
+                    if n == 0 {
+                        return Err(io::Error::new(ErrorKind::InvalidData, "The other side sent something unexpected"));
+                    }
+                }
                 n if n as usize > BLOCK => return Err(io::Error::new(ErrorKind::InvalidData, "The other side sent something unexpected")),
                 n => self.left = n as usize,
             }
+        }
+        if self.at < self.block.len() {
+            let n = out.len().min(self.block.len() - self.at);
+            out[..n].copy_from_slice(&self.block[self.at..self.at + n]);
+            self.at += n;
+            return Ok(n);
         }
         let n = out.len().min(self.left);
         let n = w.read(&mut out[..n])?;

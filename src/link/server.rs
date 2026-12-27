@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::backend::local::Local;
+use crate::os;
 use crate::backend::partial::{PartFile, hash_range, is_temporary};
 use crate::backend::{Backend, NewContents, Upload};
 use std::collections::HashMap;
@@ -136,14 +137,10 @@ impl Drop for Server {
 
 /// The address other computers in the same network can reach this one at.
 pub fn own_address() -> Option<IpAddr> {
-    // Connecting a UDP socket sends nothing; it only makes Windows choose the network adapter.
+    // Connecting a UDP socket sends nothing; it only makes the system choose the network adapter.
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.0.2.1:9").ok()?;
     s.local_addr().ok().map(|a| a.ip())
-}
-
-pub fn computer_name() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or("Zipline".into())
 }
 
 /// Leaves the session when the connection ends, however that happens.
@@ -206,7 +203,7 @@ impl Shared {
         }
         self.sessions.lock().unwrap().entry(session.clone()).or_default().connections += 1;
         let member = Member(self, session);
-        w.put(&Reply::Hello { name: computer_name() })?;
+        w.put(&Reply::Hello { name: os::computer_name(), windows: cfg!(windows) })?;
         w.flush()?;
         w.set_timeout(IDLE)?;
         while !self.stop.load(Relaxed) {
@@ -271,7 +268,7 @@ impl Shared {
                     }
                     None => {}
                 }
-                let meta = Entry { size: file.size, size_unknown: file.unknown, mtime: file.mtime, ..Default::default() };
+                let meta = Entry { size: file.size, size_unknown: file.unknown, mtime: file.mtime, mode: file.mode, ..Default::default() };
                 let up = PartFile::open(&dst, &meta, parts, file.replace)?;
                 let id = self.next.fetch_add(1, Relaxed);
                 self.sessions.lock().unwrap().entry(session.into()).or_default().uploads.insert(id, (file, parts, Arc::new(up)));
@@ -376,10 +373,8 @@ impl Shared {
         };
         let files: Vec<_> = paths.iter().take(BUNDLE_FILES).map(read).collect();
         w.put(&Reply::Files(files.iter().map(|f| f.as_ref().map(|b| b.len() as u64).map_err(|e| format!("{e:#}"))).collect()))?;
-        for b in files.iter().flatten() {
-            w.write_all(b)?;
-        }
-        Ok(())
+        let all: Vec<u8> = files.into_iter().flatten().flatten().collect();
+        w.put_blocks(&mut &all[..]).map(|_| ())
     }
 
     fn put(&self, w: &mut Wire, files: &[NewFile], check: bool) -> Result<Result<Reply>> {
@@ -388,11 +383,13 @@ impl Shared {
             bail!("The bundle is too large");
         }
         let mut buf = vec![0; total.unwrap() as usize];
-        w.read_exact(&mut buf)?;
+        let mut blocks = Blocks::new(&mut *w);
+        blocks.read_exact(&mut buf)?;
+        blocks.drain()?;
         let mut rest = &buf[..];
         let stored = files.iter().map(|f| {
             let data = rest.split_off(..f.size as usize).unwrap();
-            let r = self.target(&f.path).and_then(|p| crate::backend::copy::store(&NewContents { path: &text(&p), mtime: f.mtime, data, replace: f.replace }, check));
+            let r = self.target(&f.path).and_then(|p| crate::backend::copy::store(&NewContents { path: &text(&p), mtime: f.mtime, mode: f.mode, data, replace: f.replace }, check));
             r.err().map(|e| format!("{e:#}"))
         });
         Ok(Ok(Reply::Stored(stored.collect())))

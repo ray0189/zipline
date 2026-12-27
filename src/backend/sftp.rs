@@ -285,6 +285,7 @@ impl Backend for Sftp {
                     size: if is_dir { 0 } else { f.attrs.size.unwrap_or(0) },
                     size_unknown: false,
                     mtime: f.attrs.mtime.map(i64::from),
+                    mode: f.attrs.permissions.map(|p| p & 0o777),
                     name,
                     path,
                 });
@@ -295,7 +296,7 @@ impl Backend for Sftp {
 
     fn stat(&self, path: &str) -> Result<Entry> {
         let a = RT.block_on(self.conn()?.sftp.stat(path)).map_err(sftp_err)?.attrs;
-        Ok(Entry { path: path.into(), is_dir: a.is_dir(), size: a.size.unwrap_or(0), mtime: a.mtime.map(i64::from), ..Default::default() })
+        Ok(Entry { path: path.into(), is_dir: a.is_dir(), size: a.size.unwrap_or(0), mtime: a.mtime.map(i64::from), mode: a.permissions.map(|p| p & 0o777), ..Default::default() })
     }
 
     fn parent(&self, path: &str) -> Option<String> {
@@ -347,7 +348,7 @@ impl Backend for Sftp {
         let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
         let h = RT.block_on(conn.sftp.open(&tmp, flags, FileAttributes::empty())).map_err(sftp_err)?;
         let first = Mutex::new(Some((conn, h.handle.as_ref().into())));
-        Ok(Box::new(SftpUpload { store: self.clone(), first, tmp, dst: path.into(), mtime: meta.mtime, replace }))
+        Ok(Box::new(SftpUpload { store: self.clone(), first, tmp, dst: path.into(), mtime: meta.mtime, mode: meta.mode, replace }))
     }
 }
 
@@ -417,6 +418,7 @@ struct SftpUpload {
     tmp: String,
     dst: String,
     mtime: Option<i64>,
+    mode: Option<u32>,
     replace: bool,
 }
 
@@ -463,8 +465,9 @@ impl Upload for SftpUpload {
     fn finish(&self) -> Result<()> {
         let conn = self.store.conn()?;
         RT.block_on(async {
-            if let Some(t) = self.mtime.and_then(|t| u32::try_from(t).ok()) {
-                let attrs = FileAttributes { mtime: Some(t), atime: Some(t), ..FileAttributes::empty() };
+            let time = self.mtime.and_then(|t| u32::try_from(t).ok());
+            if time.is_some() || self.mode.is_some() {
+                let attrs = FileAttributes { mtime: time, atime: time, permissions: self.mode, ..FileAttributes::empty() };
                 // Not every server allows this, and the content is what matters.
                 let _ = conn.sftp.setstat(&self.tmp, attrs).await;
             }

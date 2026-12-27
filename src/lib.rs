@@ -3,6 +3,7 @@
 pub mod backend;
 pub mod engine;
 pub mod link;
+pub mod os;
 pub mod profile;
 
 /// Human readable byte count, e.g. `1.4 GB`.

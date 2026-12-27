@@ -9,18 +9,18 @@ use std::time::Duration;
 use zipline::backend::{Entry, Store, local::Local, sftp};
 use zipline::engine::{Conflict, Job, Options, find};
 use zipline::link;
-use zipline::profile::{Kind, Profile};
+use zipline::profile::{self, Kind, Profile};
 use zipline::{fmt_bytes, fmt_secs};
 
 const HELP: &str = r"zipline-cli - fast parallel file transfer
 
   zipline-cli copy <from>... <to folder> [options]
   zipline-cli move <from>... <to folder> [options]
-  zipline-cli share <folder> [--writable] [--port N] [--bind IP]
+  zipline-cli share <folder> [--writable] [--port N] [--bind IP] [--keep-code]
                          let other computers with Zipline connect to this folder
 
 Locations
-  C:\folder  \\server\share\folder       local disks and Windows shares
+  C:\folder  \\server\share  /srv/files   local disks and Windows shares
   zipline://host/folder                  a computer that shares a folder with Zipline
   sftp://user@host/folder                also ftp:// ftps:// ftpis:// (implicit TLS)
   dav+https://host/folder                WebDAV
@@ -28,7 +28,8 @@ Locations
   https://host/file.zip                  download only
 
 Passwords, and the code of a shared folder, are read from ZIPLINE_FROM_PASSWORD and
-ZIPLINE_TO_PASSWORD. The share command makes up a new code each time unless ZIPLINE_CODE holds one.
+ZIPLINE_TO_PASSWORD. The share command makes up a new code each time, unless ZIPLINE_CODE holds one or
+--keep-code says to use the same one always.
 
 Options
   --verify               read every copy back and compare checksums
@@ -93,11 +94,13 @@ fn open(loc: &str, password_var: &str, x: &Extra) -> Result<(Store, String)> {
 }
 
 fn share(mut args: impl Iterator<Item = String>) -> Result<bool> {
+    let mut keep = false;
     let (mut folder, mut writable, mut port, mut bind) = (None, false, link::PORT, IpAddr::from([0, 0, 0, 0]));
     while let Some(a) = args.next() {
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
         match a.as_str() {
             "--writable" => writable = true,
+            "--keep-code" => keep = true,
             "--port" => port = value()?.parse().context("The port is not a number")?,
             "--bind" => bind = value()?.parse().context("--bind needs an IP address")?,
             o if o.starts_with("--") => bail!("Unknown option {o}"),
@@ -105,7 +108,12 @@ fn share(mut args: impl Iterator<Item = String>) -> Result<bool> {
         }
     }
     let folder = folder.context("Say which folder to share")?;
-    let code = std::env::var("ZIPLINE_CODE").unwrap_or_else(|_| link::new_code());
+    const SAVED: &str = "share-command";
+    let saved = || profile::load_password(SAVED).filter(|c| keep && link::valid_code(c));
+    let code = std::env::var("ZIPLINE_CODE").ok().or_else(saved).unwrap_or_else(link::new_code);
+    if keep {
+        profile::save_password(SAVED, "", &code).context("The code could not be saved")?;
+    }
     let s = link::server::Server::start(folder.as_ref(), writable, &code, bind, port)?;
     let ip = if bind.is_unspecified() { link::server::own_address().unwrap_or(bind) } else { bind };
     println!("Sharing {folder} ({})", if writable { "others may add, change and delete files" } else { "read only" });

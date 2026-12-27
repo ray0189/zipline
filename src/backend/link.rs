@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::link::*;
+use crate::os;
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
@@ -19,11 +20,12 @@ struct Pool {
     /// Ties all connections of this client together.
     session: String,
     idle: Mutex<Vec<(Wire, Instant)>>,
-    names: local::Local,
+    /// The other side has the rules of Windows for file names.
+    windows: bool,
 }
 
 impl Pool {
-    fn dial(&self) -> Result<(Wire, String)> {
+    fn dial(&self) -> Result<(Wire, bool)> {
         let mut last = err(ErrorKind::NotFound, format!("{} was not found", self.host));
         let addrs = (self.host.as_str(), self.port).to_socket_addrs().map_err(|_| err(ErrorKind::NotFound, format!("{} was not found", self.host)))?;
         for a in addrs {
@@ -39,8 +41,8 @@ impl Pool {
             w.set_timeout(Duration::from_secs(60))?;
             w.put(&Request::Hello { session: self.session.clone() })?;
             w.flush()?;
-            let Reply::Hello { name } = w.reply()?.ok()? else { return Err(odd()) };
-            return Ok((w, name));
+            let Reply::Hello { windows, .. } = w.reply()?.ok()? else { return Err(odd()) };
+            return Ok((w, windows));
         }
         Err(last)
     }
@@ -95,15 +97,16 @@ fn odd() -> anyhow::Error {
 
 impl Link {
     pub fn connect(host: &str, port: u16, code: &str) -> Result<Self> {
-        let pool = Pool {
+        let mut pool = Pool {
             host: host.into(),
             port,
             key: key(code)?,
             session: new_code(),
             idle: Default::default(),
-            names: local::Local::new(None),
+            windows: true,
         };
-        let (w, _) = pool.dial()?;
+        let (w, windows) = pool.dial()?;
+        pool.windows = windows;
         pool.give_back(w);
         Ok(Self(Arc::new(pool)))
     }
@@ -119,7 +122,7 @@ impl Backend for Link {
     }
 
     fn caps(&self, _: &str) -> Caps {
-        Caps { ranged_read: true, parallel_write: true, part_size: 16 << 20, workers: 12, keeps_mtime: true, ignores_case: true }
+        Caps { ranged_read: true, parallel_write: true, part_size: 16 << 20, workers: 12, keeps_mtime: true, ignores_case: self.0.windows }
     }
 
     fn list(&self, dir: &str) -> Result<Vec<Entry>> {
@@ -144,9 +147,8 @@ impl Backend for Link {
         unix_join(dir, name)
     }
 
-    /// The other side is a Windows computer as well.
     fn clean_name(&self, name: &str) -> String {
-        self.0.names.clean_name(name)
+        if self.0.windows { os::windows_name(name) } else { os::linux_name(name) }
     }
 
     fn mkdir(&self, path: &str) -> Result<()> {
@@ -173,7 +175,7 @@ impl Backend for Link {
     }
 
     fn create(&self, path: &str, meta: &Entry, parts: usize, replace: bool) -> Result<Box<dyn Upload>> {
-        let up = LinkUpload { pool: self.0.clone(), path: path.into(), size: meta.size, unknown: meta.size_unknown, mtime: meta.mtime, replace, parts, id: Mutex::new(0) };
+        let up = LinkUpload { pool: self.0.clone(), path: path.into(), size: meta.size, unknown: meta.size_unknown, mtime: meta.mtime, mode: meta.mode, replace, parts, id: Mutex::new(0) };
         up.begin()?;
         Ok(Box::new(up))
     }
@@ -191,27 +193,28 @@ impl Backend for Link {
                 return Err(odd());
             }
             let mut out = vec![];
+            let mut blocks = Blocks::new(&mut *w);
             for s in sizes {
                 out.push(match s {
                     Ok(n) => {
                         let mut b = vec![0; n as usize];
-                        w.read_exact(&mut b)?;
+                        blocks.read_exact(&mut b)?;
                         Ok(b)
                     }
                     Err(e) => Err(anyhow::Error::msg(e)),
                 });
             }
+            blocks.drain()?;
             Ok(out)
         })
     }
 
     fn put_many(&self, files: &[NewContents], check: bool) -> Result<Vec<Result<()>>> {
         self.0.with(|w| {
-            let list = files.iter().map(|f| NewFile { path: f.path.into(), size: f.data.len() as u64, mtime: f.mtime, unknown: false, replace: f.replace }).collect();
+            let list = files.iter().map(|f| NewFile { path: f.path.into(), size: f.data.len() as u64, mtime: f.mtime, mode: f.mode, unknown: false, replace: f.replace }).collect();
             w.put(&Request::Put { files: list, check })?;
-            for f in files {
-                w.write_all(f.data)?;
-            }
+            let all: Vec<u8> = files.iter().flat_map(|f| f.data).copied().collect();
+            w.put_blocks(&mut &all[..])??;
             w.flush()?;
             let Reply::Stored(r) = w.reply()?.ok()? else { return Err(odd()) };
             if r.len() != files.len() {
@@ -259,6 +262,7 @@ struct LinkUpload {
     size: u64,
     unknown: bool,
     mtime: Option<i64>,
+    mode: Option<u32>,
     replace: bool,
     parts: usize,
     id: Mutex<u64>,
@@ -266,7 +270,7 @@ struct LinkUpload {
 
 impl LinkUpload {
     fn begin(&self) -> Result<()> {
-        let file = NewFile { path: self.path.clone(), size: self.size, mtime: self.mtime, unknown: self.unknown, replace: self.replace };
+        let file = NewFile { path: self.path.clone(), size: self.size, mtime: self.mtime, mode: self.mode, unknown: self.unknown, replace: self.replace };
         match self.pool.ask(&Request::Begin { file, parts: self.parts })? {
             Reply::Upload(id) => *self.id.lock().unwrap() = id,
             _ => return Err(odd()),

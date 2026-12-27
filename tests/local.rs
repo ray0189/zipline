@@ -198,8 +198,8 @@ fn split_files_survive_lost_connections() {
     assert!(j.failures().is_empty(), "{}", j.failures()[0].reason);
     assert!(fs::read(d.dst("big.bin")).unwrap() == data);
     assert_eq!(j.count.bytes_done.load(Relaxed), data.len() as u64);
-    use std::os::windows::fs::MetadataExt;
-    assert_eq!(fs::metadata(d.dst("big.bin")).unwrap().file_attributes() & 0x200, 0, "sparse flag is cleared");
+    #[cfg(windows)]
+    assert_eq!(std::os::windows::fs::MetadataExt::file_attributes(&fs::metadata(d.dst("big.bin")).unwrap()) & 0x200, 0, "sparse flag is cleared");
 }
 
 #[test]
@@ -216,16 +216,35 @@ fn a_bad_copy_is_reported_and_never_costs_the_original() {
 
 #[test]
 fn failures_can_be_retried() {
-    use std::os::windows::fs::OpenOptionsExt;
     let _g = ONE.lock();
     let d = Dirs::new("retry");
     write(d.src("ok.txt"), b"ok");
     write(d.src("locked.txt"), b"locked");
-    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(d.src("locked.txt")).unwrap();
+    #[cfg(windows)]
+    let lock = std::os::windows::fs::OpenOptionsExt::share_mode(fs::OpenOptions::new().read(true), 0).open(d.src("locked.txt")).unwrap();
+    // A folder in the way works for every user, while root can read files without permission.
+    #[cfg(unix)]
+    let (path, aside) = (d.src("locked.txt"), d.0.join("aside"));
+    #[cfg(unix)]
+    let s: Store = Arc::new(Remote { fail_first: Mutex::new(0), corrupt: false });
+    #[cfg(unix)]
+    let items = s.list(&d.src("").to_string_lossy()).unwrap();
+    #[cfg(unix)]
+    fs::rename(&path, &aside).unwrap();
+    #[cfg(unix)]
+    let j = {
+        let j = Job::start(s, items, local(), d.dst("").to_string_lossy().into_owned(), Options::default()).unwrap();
+        wait(&j);
+        j
+    };
+    #[cfg(windows)]
     let j = copy(&d, Options::default());
     assert_eq!((j.failure_count(), j.count.files_done.load(Relaxed)), (1, 1));
     assert_eq!(j.progress(), 1.0);
+    #[cfg(windows)]
     drop(lock);
+    #[cfg(unix)]
+    fs::rename(&aside, &path).unwrap();
     let j = j.retry_failed();
     wait(&j);
     assert_eq!((j.failure_count(), j.count.files_done.load(Relaxed)), (0, 1));
@@ -272,9 +291,12 @@ fn refuses_to_copy_a_folder_into_itself() {
 
 #[test]
 fn names_from_other_systems_are_made_safe() {
-    let l = Local::new(None);
+    use zipline::os::{linux_name, windows_name};
     for (name, safe) in [("a:b?.txt", "a_b_.txt"), (r"..\..\evil", ".._.._evil"), ("..", "_"), ("CON", "_CON"), ("com1.txt", "_com1.txt"), ("dot.", "dot_"), (".setup.exe.0a1b2c3d.zipline-LIST", "_.setup.exe.0a1b2c3d.zipline-LIST"), ("fine.txt", "fine.txt"), ("console.log", "console.log")] {
-        assert_eq!(l.clean_name(name), safe);
+        assert_eq!(windows_name(name), safe);
+    }
+    for (name, safe) in [("a:b?.txt", "a:b?.txt"), ("../evil", ".._evil"), ("..", "_"), ("CON", "CON"), (".x.0a1b2c3d.zipline-part", "_.x.0a1b2c3d.zipline-part")] {
+        assert_eq!(linux_name(name), safe);
     }
 }
 
@@ -302,6 +324,7 @@ fn moving_keeps_an_original_that_changed_meanwhile() {
     assert!(fs::read(d.dst("log.txt")).unwrap().ends_with(b"aimportant"));
 }
 
+#[cfg(windows)]
 #[test]
 fn attributes_and_streams_are_kept() {
     let _g = ONE.lock();
@@ -322,4 +345,36 @@ fn attributes_and_streams_are_kept() {
         assert_eq!(fs::read(format!("{}:Zone.Identifier", p.display())).unwrap(), b"[ZoneTransfer]");
         assert!(fs::metadata(&p).unwrap().permissions().readonly());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn permissions_are_kept_and_special_files_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = ONE.lock();
+    let modes = [("run.sh", 0o755), ("secret.txt", 0o600), ("fixed.bin", 0o444), ("plain.txt", 0o644)];
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let d = Dirs::new("modes");
+    for (i, (name, m)) in modes.into_iter().enumerate() {
+        write(d.src(name), &vec![7; if i % 2 == 0 { 10 } else { 3_000_001 }]);
+        fs::set_permissions(d.src(name), fs::Permissions::from_mode(m)).unwrap();
+    }
+    std::os::unix::fs::symlink("run.sh", d.src("link")).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(d.src("pipe")).status().unwrap().success());
+    for (verify, remote) in [(false, false), (true, false), (true, true)] {
+        let _ = fs::remove_dir_all(d.dst(""));
+        let dst: Store = if remote { Arc::new(Remote { fail_first: Mutex::new(0), corrupt: false }) } else { local() };
+        let j = copy_as(&d, dst, Options { verify, ..Default::default() });
+        assert!(j.failures().is_empty(), "{}", j.failures()[0].reason);
+        assert_eq!(j.count.links.load(Relaxed), 2);
+        for (name, m) in modes {
+            assert_eq!(mode(&d.dst(name)), m, "{name}");
+            assert!(fs::read(d.dst(name)).unwrap() == fs::read(d.src(name)).unwrap());
+        }
+    }
+    // Names that only differ in case are different files.
+    write(d.src("RUN.sh"), b"other");
+    let j = copy_as(&d, local(), Options::default());
+    assert_eq!((j.failure_count(), j.count.files_done.load(Relaxed)), (0, 1));
+    assert_eq!(fs::read(d.dst("RUN.sh")).unwrap(), b"other");
 }

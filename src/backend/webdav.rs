@@ -83,6 +83,7 @@ fn parse_listing(xml: &str, dir: &str) -> Result<Vec<Entry>> {
             is_link: false,
             size: size.unwrap_or(0),
             size_unknown: size.is_none() && !is_dir,
+            mode: None,
             mtime: http_time(find("getlastmodified").and_then(|n| n.text())),
         });
     }
