@@ -1,0 +1,15 @@
+name: Try Linux
+on: { push: { branches: [try-linux] } }
+permissions: { contents: read }
+jobs:
+  linux:
+    strategy: { fail-fast: false, matrix: { include: [ { os: ubuntu-latest, args: "" }, { os: ubuntu-latest, args: "--no-default-features --target x86_64-unknown-linux-musl" } ] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --no-self-update --target x86_64-unknown-linux-musl && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools libxkbcommon-dev libwayland-dev
+      - run: cargo test --release --locked ${{ matrix.args }} -- --nocapture
+        env: { TARGET_CC: "${{ matrix.args && 'musl-gcc' || 'gcc' }}", RUST_BACKTRACE: 1 }
