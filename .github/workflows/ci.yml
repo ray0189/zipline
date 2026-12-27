@@ -1,0 +1,200 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # The release workflow runs these same jobs, so a release only holds programs that passed them.
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: windows-x86_64
+            # Without this the programs need the Visual C++ runtime, which a fresh Windows does not have.
+            rustflags: -C target-feature=+crt-static
+          - os: ubuntu-latest
+          # The released desktop program is built here, because a program built on an older system
+          # also runs on newer ones, but not the other way round.
+          - os: ubuntu-24.04
+            artifact: linux-desktop-x86_64
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc -vV
+
+      - name: Install the libraries of the desktop app
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev \
+            libxkbcommon-x11-0 libegl1 libgl1 libgl1-mesa-dri xvfb xauth
+
+      # A release is always built from scratch.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          key: ${{ matrix.os }}
+
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+
+      - name: Check that the desktop app starts
+        if: runner.os == 'Linux'
+        run: |
+          # The app runs until it is stopped, so running out of time is the good result.
+          result=0
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a timeout 15 target/release/zipline || result=$?
+          if [ "$result" -ne 124 ]; then
+            echo "::error::The desktop app ended by itself with exit code $result."
+            exit 1
+          fi
+
+      - name: Check that no Visual C++ runtime is needed
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($exe in 'zipline.exe', 'zipline-cli.exe') {
+            if (Select-String -LiteralPath "target/release/$exe" -Pattern 'VCRUNTIME140' -SimpleMatch -Quiet) {
+              throw "$exe needs the Visual C++ runtime"
+            }
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.artifact
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          # Each system has only the programs with its own spelling. The Linux archive gets the static
+          # zipline-cli of the other job.
+          path: |
+            target/release/zipline
+            target/release/zipline.exe
+            target/release/zipline-cli.exe
+
+  linux-cli:
+    name: Static zipline-cli (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            # GCC would otherwise add code that asks glibc for the processor type, which musl lacks.
+            cflags: -mno-outline-atomics
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      RUSTFLAGS: -C target-feature=+crt-static
+      TARGET_CC: musl-gcc
+      TARGET_CFLAGS: ${{ matrix.cflags }}
+      TARGET_AR: ar
+      TARGET_RANLIB: ranlib
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and musl
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update --target "$TARGET"
+          rustup default stable
+          rustc -vV
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref_type != 'tag'
+        with:
+          key: ${{ matrix.arch }}
+
+      - run: cargo build --release --locked --no-default-features --bin zipline-cli --target "$TARGET"
+
+      - name: Check that the program is static
+        run: |
+          cli=target/$TARGET/release/zipline-cli
+          file "$cli"
+          ldd "$cli" || true
+          # A static program names no loader and no libraries.
+          if readelf --program-headers "$cli" | grep INTERP || readelf --dynamic "$cli" | grep NEEDED; then
+            echo "::error::zipline-cli is not static."
+            exit 1
+          fi
+
+      - run: cargo test --release --locked --no-default-features --target "$TARGET"
+
+      - name: Try the program
+        run: bash packaging/smoke.sh "target/$TARGET/release/zipline-cli"
+
+      - name: Try the server installation
+        run: sudo ZIPLINE_TEST_INSTALL=yes bash packaging/test-install.sh "target/$TARGET/release/zipline-cli"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-cli-${{ matrix.arch }}
+          if-no-files-found: error
+          path: target/${{ env.TARGET }}/release/zipline-cli
+
+  interop:
+    name: Windows and Linux together
+    needs: [test, linux-cli]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64
+          path: programs/windows
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-cli-x86_64
+          path: programs/linux
+
+      # The runner has WSL 2, but no Linux distribution in it.
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Debian-13
+          wsl-version: 2
+
+      - name: Exchange files
+        shell: powershell
+        run: >-
+          packaging/interop.ps1
+          -WindowsCli programs/windows/zipline-cli.exe
+          -LinuxCli programs/linux/zipline-cli
+          -OpenFirewall
