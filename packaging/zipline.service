@@ -1,0 +1,59 @@
+# Shares a folder with other computers that have Zipline. install-server.sh sets this up.
+#
+# The settings are in /etc/default/zipline. The whole file system is read-only for this service;
+# install-server.sh writes the exception for a writable shared folder to
+# /etc/systemd/system/zipline.service.d/folder.conf.
+
+[Unit]
+Description=Zipline shared folder
+After=network-online.target
+Wants=network-online.target
+# Keep trying, for example while the disk with the folder is missing.
+StartLimitIntervalSec=0
+
+[Service]
+User=zipline
+Group=zipline
+EnvironmentFile=/etc/default/zipline
+Environment=ZIPLINE_CONFIG=/var/lib/zipline
+StateDirectory=zipline
+StateDirectoryMode=0700
+RuntimeDirectory=zipline
+RuntimeDirectoryMode=0700
+# The address and the code go to a file that only root and the zipline user can read. In the system
+# log, more people could see the code.
+ExecStart=/bin/sh -c 'if [ "$$ZIPLINE_WRITABLE" = yes ]; then set -- --writable; fi; \
+    exec /usr/local/bin/zipline-cli share "$$ZIPLINE_FOLDER" "$$@" --port "$$ZIPLINE_PORT" --keep-code \
+    >/run/zipline/share.txt'
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+# New files can be changed by members of the group zipline.
+UMask=0002
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
