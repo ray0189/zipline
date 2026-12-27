@@ -97,3 +97,26 @@ install_server --uninstall
 if systemctl is-active --quiet zipline; then fail "the service still runs"; fi
 install_server --uninstall
 passed "uninstalled, twice, and the shared folder is still there"
+
+# Everything with one command, for a folder that belongs to somebody else.
+easy() { ZIPLINE_CLI=$dir/zipline-cli bash "$here/easy-server.sh" "$@" --yes --port 47831 >"$dir/easy.txt" 2>&1; }
+person=${SUDO_USER:-root}
+mkdir -p "$shared/old"
+echo "old" >"$shared/old/file.txt"
+chown -R "$person:" "$shared"
+chmod -R go-rwx "$shared"
+if ! easy "$shared"; then
+    grep -v "Code" "$dir/easy.txt" || true
+    fail "easy-server.sh did not work"
+fi
+wait_ready
+copy "$dir/second.txt" zipline://127.0.0.1:47831/old
+copy zipline://127.0.0.1:47831/old/file.txt "$dir/fetched"
+cmp "$shared/old/file.txt" "$dir/fetched/file.txt" || fail "the old file could not be fetched"
+[ "$(stat -c %U "$shared/old/file.txt")" = "$person" ] || fail "easy-server.sh changed the owner of a file"
+# shellcheck disable=SC2016
+runuser -u "$person" -- sh -c 'echo more >>"$1"' sh "$shared/old/second.txt" || fail "$person cannot change a file that arrived"
+if easy /home; then fail "easy-server.sh accepted /home"; fi
+if easy no-such-share; then fail "easy-server.sh accepted a share that does not exist"; fi
+install_server --uninstall
+passed "set up with one command"

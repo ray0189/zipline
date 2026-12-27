@@ -84,6 +84,16 @@ Other servers can be remembered too: `zipline-cli add web sftp://me@example.com`
 
 ## Linux server in two minutes
 
+With one command, as your normal user. The last word is the name of a Windows share of that computer, or the
+path of a folder. It downloads Zipline, asks before it changes anything, and shows the address and the code
+at the end. Nothing has to be built.
+
+```sh
+bash <(curl -fsSL https://raw.githubusercontent.com/ray0189/zipline/main/packaging/easy-server.sh) Storage
+```
+
+Add `--read-only` if other computers should not change anything. Or step by step:
+
 The command line version runs on any 64-bit Linux without installing anything else: Debian, Ubuntu, Fedora,
 Alpine, a NAS or a Raspberry Pi with a 64-bit system.
 
