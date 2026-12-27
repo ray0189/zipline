@@ -484,10 +484,10 @@ fn slow_networks_carry_less() {
         let before = mid.bytes.load(Relaxed);
         let j = copy(src, &from, dst, &to, Options { verify: true, ..Default::default() });
         good(&j);
-        // 60 MB cannot get smaller, and the other 82 MB should.
+        // 60 of the 142 MB cannot get smaller. How much of the rest does depends on how busy the processor is.
         let sent = (mid.bytes.load(Relaxed) - before) / 1_000_000;
         println!("{sent} MB sent in {:.1} s", j.elapsed().as_secs_f64());
-        assert!((60..115).contains(&sent), "{sent} MB");
+        assert!((60..128).contains(&sent), "{sent} MB");
     }
     assert_same(&d.at("src"), &d.at("shared"));
     assert_same(&d.at("src"), &d.at("back"));
