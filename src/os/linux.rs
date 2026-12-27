@@ -8,7 +8,7 @@ use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -111,6 +111,30 @@ fn c_path(p: &Path) -> io::Result<CString> {
 }
 
 /// Which kind of device a path lives on. Spinning disks get slower when read in parallel.
+/// The device in the list of mounts that holds `path`.
+fn mounted_from(path: &Path) -> Option<u64> {
+    let path = fs::canonicalize(path).ok()?;
+    let list = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let device = mount_source(&list, &path)?;
+    let m = fs::metadata(device).ok()?;
+    m.file_type().is_block_device().then(|| m.rdev())
+}
+
+/// Look for the innermost mount around `path`. Later lines hide earlier ones.
+fn mount_source(list: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in list.lines() {
+        let Some((before, after)) = line.split_once(" - ") else { continue };
+        let (Some(at), Some(source)) = (before.split(' ').nth(4), after.split(' ').nth(1)) else { continue };
+        let at = at.replace("\\040", " ");
+        let depth = Path::new(&at).components().count();
+        if path.starts_with(&at) && best.as_ref().is_none_or(|b| b.0 <= depth) {
+            best = Some((depth, source.into()));
+        }
+    }
+    best.map(|b| b.1)
+}
+
 pub fn disk_kind(path: &str) -> Disk {
     // The folder may not exist yet.
     let Some(m) = Path::new(path).ancestors().find_map(|p| fs::metadata(p).ok()) else { return Disk::Solid };
@@ -131,11 +155,13 @@ pub fn disk_kind(path: &str) -> Disk {
             return Disk::Network;
         }
     }
-    let dev = format!("/sys/dev/block/{}:{}", libc::major(m.dev()), libc::minor(m.dev()));
+    // Btrfs, which many network storage devices use, only tells its disk in the list of mounts.
+    let id = if libc::major(m.dev()) == 0 { mounted_from(at).unwrap_or(m.dev()) } else { m.dev() };
+    let dev = format!("/sys/dev/block/{}:{}", libc::major(id), libc::minor(id));
     // Virtual disks say that they spin, whatever they are stored on.
     let vendor = ["device/vendor", "../device/vendor"].iter().find_map(|q| fs::read_to_string(format!("{dev}/{q}")).ok()).unwrap_or_default();
     let name = fs::canonicalize(&dev).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    if ["/virtio", "/vbd-", "/virtual/"].iter().any(|v| name.contains(v)) || ["Msft", "VMware", "QEMU", "Google", "VBOX"].contains(&vendor.trim()) {
+    if ["/virtio", "/vbd-"].iter().any(|v| name.contains(v)) || ["Msft", "VMware", "QEMU", "Google", "VBOX"].contains(&vendor.trim()) {
         return Disk::Solid;
     }
     // Partitions are folders inside the folder of their disk.
@@ -237,4 +263,18 @@ pub fn load_password(id: &str) -> Option<String> {
 
 pub fn delete_password(id: &str) {
     let _ = change_passwords(|all| drop(all.remove(id)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_innermost_mount_holds_a_folder() {
+        let list = "22 1 9:0 / / rw - ext4 /dev/md0 rw\n30 22 0:35 /@syno /volume1 rw,relatime shared:9 - btrfs /dev/mapper/cachedev_0 rw\n31 22 0:36 / /my\\040disk rw - btrfs /dev/md3 rw\n";
+        let source = |p: &str| mount_source(list, Path::new(p)).unwrap();
+        assert_eq!(source("/volume1/photos"), "/dev/mapper/cachedev_0");
+        assert_eq!(source("/volume10"), "/dev/md0");
+        assert_eq!(source("/my disk/x"), "/dev/md3");
+    }
 }

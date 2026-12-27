@@ -33,7 +33,7 @@ tarball() {
     tar -C "$work" --owner=0 --group=0 --numeric-owner --sort=name -czf "$out/$name.tar.gz" "$name"
 }
 
-server=("$here/install-server.sh" "$here/zipline.service" "$root/README.md" "$root/LICENSE")
+server=("$here/install-server.sh" "$here/nas.sh" "$here/zipline.service" "$root/README.md" "$root/LICENSE")
 
 tarball "zipline-$version-linux-x86_64" \
     "$programs/linux-desktop-x86_64/zipline" "$programs/linux-cli-x86_64/zipline-cli" "${server[@]}"

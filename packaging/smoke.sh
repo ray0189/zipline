@@ -124,3 +124,24 @@ for _ in $(seq 1 10); do
 done
 [[ $found == *":$port"* ]] || fail "the server was not found in the network: $found"
 passed "finding a computer in the network"
+
+# The start script for network storage devices.
+stop_server
+mkdir "$dir/nas"
+cp "$cli" "$here/nas.sh" "$dir/nas/"
+nas() { sh "$dir/nas/nas.sh" "$@"; }
+if ! nas start "$dir/share" --writable --port "$port" --bind 127.0.0.1 >"$dir/nas.txt"; then
+    cat "$dir/nas.txt"
+    fail "nas.sh did not start"
+fi
+code=$(awk '$1 == "Code" { print $2 }' "$dir/nas.txt")
+mkdir "$dir/from-nas"
+copy "$code" "$address/files" "$dir/from-nas"
+compare "$dir/files" "$dir/from-nas/files"
+nas start "$dir/share" --port "$port" --bind 127.0.0.1 >/dev/null || fail "nas.sh did not start again"
+nas status | grep -F "$code" >/dev/null || fail "nas.sh changed the code"
+others=$(find "$dir/nas" -type f -perm /077 ! -name zipline-cli ! -name nas.sh ! -name zipline.pid)
+[ -z "$others" ] || fail "other users can read $others"
+nas stop >/dev/null
+if nas status >/dev/null; then fail "nas.sh did not stop"; fi
+passed "the start script for a NAS"

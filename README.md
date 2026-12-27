@@ -108,6 +108,30 @@ To share a folder only for the moment, no installation is needed:
 ./zipline-cli share ~/files --writable
 ```
 
+## NAS (Synology, QNAP, Unraid, TrueNAS SCALE)
+
+These have their own way of starting programs, so use `nas.sh` instead of the installer. It keeps everything
+in one folder and changes nothing in the system.
+
+1. Find the processor type: open a terminal (SSH) on the NAS and run `uname -m`. `x86_64` and `aarch64` work.
+2. Extract the matching `zipline-cli-…-linux-….tar.gz` into a folder on a data volume, for example
+   `/volume1/zipline`. Do not put it into a shared folder that others can open.
+3. Start it with the folders to share. It shows the address and the code:
+
+   ```sh
+   sudo sh /volume1/zipline/nas.sh start /volume1/photos /volume1/files --writable
+   ```
+
+4. Let the NAS run the same line at every start:
+   - **Synology:** Control Panel > Task Scheduler > Create > Triggered Task > User-defined script, event Boot-up.
+   - **Unraid:** the User Scripts plugin, "At Startup of Array".
+   - **TrueNAS SCALE:** System > Advanced > Init/Shutdown Scripts, type Command, when Post Init.
+   - **QNAP:** autorun.sh; how to turn it on depends on the model.
+
+`nas.sh status` shows address and code again, `nas.sh stop` ends it. If the firewall of the NAS is on, allow
+port 47800, TCP and UDP. Files that arrive belong to the user that started the script. Do not forward the
+port to the internet.
+
 ## The service on the server
 
 The installer sets up a systemd service that starts with the server. It needs a Linux with systemd.

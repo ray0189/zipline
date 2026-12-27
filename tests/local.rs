@@ -40,6 +40,10 @@ fn write(p: PathBuf, data: &[u8]) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, data).unwrap();
 }
+/// The path in the form that Windows accepts at any length.
+fn long(p: PathBuf) -> PathBuf {
+    if cfg!(windows) { format!(r"\\?\{}", p.display()).replace('/', "\\").into() } else { p }
+}
 fn age(p: &Path, secs: u64) {
     let f = fs::OpenOptions::new().write(true).open(p).unwrap();
     f.set_modified(SystemTime::now() - Duration::from_secs(secs)).unwrap();
@@ -124,14 +128,14 @@ fn copies_trees_and_skips_what_is_already_there() {
     write(d.src("ünïcode 日本.txt"), b"x");
     fs::create_dir_all(d.src("a/empty folder")).unwrap();
     let deep = format!("{}/deep.txt", ["long folder name that adds up"; 12].join("/"));
-    write(PathBuf::from(format!(r"\\?\{}", d.src(&deep).display()).replace('/', "\\")), b"deep");
+    write(long(d.src(&deep)), b"deep");
     age(&d.src("a/b0/f0.txt"), 100_000);
 
     let j = copy(&d, Options::default());
     assert_eq!((j.failure_count(), j.count.files_done.load(Relaxed)), (0, 303));
     assert_eq!(fs::read(d.dst("a/b3/f3.txt")).unwrap(), b"file 3");
     assert!(d.dst("a/empty folder").is_dir());
-    assert_eq!(fs::read(format!(r"\\?\{}", d.dst(&deep).display()).replace('/', "\\")).unwrap(), b"deep");
+    assert_eq!(fs::read(long(d.dst(&deep))).unwrap(), b"deep");
     let (a, b) = (fs::metadata(d.src("a/b0/f0.txt")).unwrap(), fs::metadata(d.dst("a/b0/f0.txt")).unwrap());
     assert_eq!(a.modified().unwrap(), b.modified().unwrap());
 
@@ -284,7 +288,9 @@ fn refuses_to_copy_a_folder_into_itself() {
     fs::create_dir_all(d.src("a/inner")).unwrap();
     let s = local();
     let a = find(&*s, &d.src("a").to_string_lossy()).unwrap();
-    for target in ["", "a", "a/inner", "A/INNER"] {
+    // On Linux, "A" would be another folder.
+    let other_case = cfg!(windows).then_some("A/INNER");
+    for target in ["", "a", "a/inner"].into_iter().chain(other_case) {
         assert!(Job::start(s.clone(), vec![a.clone()], s.clone(), d.src(target).to_string_lossy().into_owned(), Options::default()).is_err(), "{target}");
     }
 }
