@@ -13,6 +13,12 @@ use zipline::link::{self, discover::{Found, search}};
 use zipline::profile::{self, Kind, Profile};
 use zipline::{fmt_bytes, fmt_secs};
 
+// The usual macros end the program when nobody reads the output any more, as in `share | head`. Sharing and
+// copying must go on.
+macro_rules! say { ($($t:tt)*) => {{ let _ = writeln!(std::io::stdout(), $($t)*); }}; }
+macro_rules! show { ($($t:tt)*) => {{ let _ = write!(std::io::stdout(), $($t)*); }}; }
+macro_rules! complain { ($($t:tt)*) => {{ let _ = writeln!(std::io::stderr(), $($t)*); }}; }
+
 const HELP: &str = r"zipline-cli - fast parallel file transfer
 
   zipline-cli copy <from>... <to folder> [options]
@@ -184,7 +190,7 @@ fn add(name: &str, address: Option<&str>, x: &Extra) -> Result<()> {
             let all = search();
             match (all.iter().find(|f| f.name.eq_ignore_ascii_case(name)), &all[..]) {
                 (Some(f), _) | (None, [f]) => {
-                    println!("Found {} at {}", f.name, f.address);
+                    say!("Found {} at {}", f.name, f.address);
                     format!("zipline://{}:{}", f.address, f.port)
                 }
                 (None, []) => bail!("No computer was found that shares something. Start sharing there, or give its address: zipline-cli add {name} zipline://ADDRESS"),
@@ -222,7 +228,7 @@ fn add(name: &str, address: Option<&str>, x: &Extra) -> Result<()> {
         all.push(p);
     })?;
     old.iter().for_each(|id| profile::delete_password(id));
-    println!("Connected. From now on, use it as {name}:  for example: zipline-cli ls {name}:");
+    say!("Connected. From now on, use it as {name}:  for example: zipline-cli ls {name}:");
     Ok(())
 }
 
@@ -233,21 +239,21 @@ fn forget(name: &str) -> Result<()> {
         bail!("Nothing is remembered as {name}. See: zipline-cli places");
     }
     gone.iter().for_each(|id| profile::delete_password(id));
-    println!("{name} is forgotten.");
+    say!("{name} is forgotten.");
     Ok(())
 }
 
 fn show_found(all: &[Found]) {
     for f in all {
-        println!("{:<20} zipline://{}:{}  ({})", f.name, f.address, f.port, if f.windows { "Windows" } else { "Linux" });
+        say!("{:<20} zipline://{}:{}  ({})", f.name, f.address, f.port, if f.windows { "Windows" } else { "Linux" });
     }
 }
 
 fn find_computers() {
     let all = search();
     if all.is_empty() {
-        println!("No computer in this network shares something with Zipline right now.");
-        println!("If one should, allow port {} (TCP and UDP) in its firewall.", link::PORT);
+        say!("No computer in this network shares something with Zipline right now.");
+        say!("If one should, allow port {} (TCP and UDP) in its firewall.", link::PORT);
     }
     show_found(&all);
 }
@@ -255,11 +261,11 @@ fn find_computers() {
 fn places() -> Result<()> {
     let all = profile::load_connections()?;
     if all.is_empty() {
-        println!("Nothing yet. Example: zipline-cli add nas zipline://192.168.1.20");
+        say!("Nothing yet. Example: zipline-cli add nas zipline://192.168.1.20");
     }
     for p in all {
         let port = if p.port == 0 { String::new() } else { format!(":{}", p.port) };
-        println!("{:<20} {}{port}  ({})", format!("{}:", p.title()), p.host, p.kind.label());
+        say!("{:<20} {}{port}  ({})", format!("{}:", p.title()), p.host, p.kind.label());
     }
     Ok(())
 }
@@ -313,10 +319,10 @@ fn share(mut args: impl Iterator<Item = String>) -> Result<bool> {
     let s = link::server::Server::start_many(&folders, writable, &code, bind, port)?;
     let ip = if bind.is_unspecified() { link::server::own_address().unwrap_or(bind) } else { bind };
     let names: Vec<_> = folders.iter().map(|f| f.display().to_string()).collect();
-    println!("Sharing {} ({})", names.join(", "), if writable { "others may add, change and delete files" } else { "read only" });
-    println!("Address  zipline://{ip}:{}", s.addr.port());
-    println!("Code     {code}");
-    println!("Press Ctrl+C to stop.");
+    say!("Sharing {} ({})", names.join(", "), if writable { "others may add, change and delete files" } else { "read only" });
+    say!("Address  zipline://{ip}:{}", s.addr.port());
+    say!("Code     {code}");
+    say!("Press Ctrl+C to stop.");
     loop {
         std::thread::park();
     }
@@ -332,7 +338,7 @@ fn run() -> Result<bool> {
         Some("share") => return share(args),
         Some("find" | "add" | "ls" | "places" | "forget") => {}
         _ => {
-            println!("{HELP}");
+            say!("{HELP}");
             return Ok(true);
         }
     }
@@ -390,7 +396,7 @@ fn run() -> Result<bool> {
         let job = Job::start(src, items, dst.clone(), dst_dir.clone(), opts)?;
         let c = &job.count;
         while !job.is_finished() {
-            print!("\r{:3.0}%  {} of {} files  {}/s   ", job.progress() * 100.0, c.files_done.load(Relaxed), c.files.load(Relaxed), fmt_bytes(job.speed() as u64));
+            show!("\r{:3.0}%  {} of {} files  {}/s   ", job.progress() * 100.0, c.files_done.load(Relaxed), c.files.load(Relaxed), fmt_bytes(job.speed() as u64));
             let _ = std::io::stdout().flush();
             for _ in 0..20 {
                 if !job.is_finished() {
@@ -399,7 +405,7 @@ fn run() -> Result<bool> {
             }
         }
         let secs = job.elapsed().as_secs_f64().max(0.001);
-        println!(
+        say!(
             "\r{} files, {} in {:.2} s ({}/s, {} workers), {} already up to date, {} existing files kept, {} links ignored, {} failed   ",
             c.files_done.load(Relaxed),
             fmt_bytes(c.bytes_done.load(Relaxed)),
@@ -412,13 +418,13 @@ fn run() -> Result<bool> {
             job.failure_count(),
         );
         if c.resumed.load(Relaxed) > 0 {
-            println!("{} of that were already there from an earlier attempt", fmt_bytes(c.resumed.load(Relaxed)));
+            say!("{} of that were already there from an earlier attempt", fmt_bytes(c.resumed.load(Relaxed)));
         }
         if secs > 60.0 {
-            println!("took {}", fmt_secs(secs as u64));
+            say!("took {}", fmt_secs(secs as u64));
         }
         for f in job.failures() {
-            eprintln!("failed: {}: {}", f.path, f.reason);
+            complain!("failed: {}: {}", f.path, f.reason);
         }
         ok &= job.failure_count() == 0;
     }
@@ -430,7 +436,7 @@ fn main() {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
         Err(e) => {
-            eprintln!("{e:#}");
+            complain!("{e:#}");
             std::process::exit(2);
         }
     }

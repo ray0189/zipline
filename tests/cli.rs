@@ -79,3 +79,12 @@ fn add_once_then_copy_by_name() {
     good(&["forget", "nas"], "");
     bad(&["ls", "nas:"], "", "Nothing is remembered as nas");
 }
+
+/// Scripts and service managers may close the output, which must not end what is running.
+#[test]
+fn nobody_has_to_read_the_output() {
+    let mut c = Command::new(CLI).arg("help").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    drop(c.stdout.take());
+    let o = c.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
