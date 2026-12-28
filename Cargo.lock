@@ -6350,6 +6350,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+ "socket2",
  "suppaftp",
  "time",
  "tokio",

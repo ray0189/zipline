@@ -6,6 +6,7 @@
 
 use super::PORT;
 use crate::os;
+use socket2::{Domain, Socket, Type};
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -41,6 +42,17 @@ fn random() -> [u8; 8] {
     b
 }
 
+/// Several servers on one computer all want to hear the questions. The system gives a question to everybody
+/// to all of them if they agree to share the port.
+fn listen(at: SocketAddr) -> io::Result<UdpSocket> {
+    let s = Socket::new(Domain::for_address(at), Type::DGRAM, None)?;
+    if at.port() != 0 {
+        s.set_reuse_address(true)?;
+    }
+    s.bind(&at.into())?;
+    Ok(s.into())
+}
+
 /// Answers questions until it is dropped.
 pub struct Responder {
     pub port: u16,
@@ -52,7 +64,7 @@ pub struct Responder {
 impl Responder {
     /// Listen on UDP port `ask` and announce the TCP port `share`.
     pub fn start(bind: IpAddr, ask: u16, share: u16) -> io::Result<Self> {
-        let s = UdpSocket::bind((bind, ask))?;
+        let s = listen(SocketAddr::new(bind, ask))?;
         s.set_read_timeout(Some(Duration::from_millis(200)))?;
         let (port, id, stop) = (s.local_addr()?.port(), random(), Arc::new(AtomicBool::new(false)));
         OWN.lock().unwrap().push(id);
@@ -233,5 +245,25 @@ mod tests {
         assert!(read_answer(&answer([1; 8], b"x"), &[2; 8], here).is_none());
         assert_eq!(read_answer(&answer([1; 8], b"a\x1b[2Jb\n"), &[1; 8], here).unwrap().name, "a[2Jb");
         assert!(read_answer(&answer([1; 8], b"")[..20], &[1; 8], here).is_none());
+    }
+
+    #[test]
+    fn two_servers_on_one_computer_can_both_listen() {
+        let on = |ip: [u8; 4]| {
+            let port = UdpSocket::bind((IpAddr::from(ip), 0)).unwrap().local_addr().unwrap().port();
+            let r = [1, 2].map(|share| Responder::start(ip.into(), port, share).unwrap());
+            (port, r)
+        };
+        on([127, 0, 0, 1]);
+        // Windows would ask the user whether the test may use the network.
+        if cfg!(target_os = "linux") {
+            let (port, r) = on([0, 0, 0, 0]);
+            // Servers of the same program are left out otherwise.
+            OWN.lock().unwrap().retain(|i| !r.iter().any(|r| r.id == *i));
+            let found = ask(&[([127, 0, 0, 1].into(), SocketAddr::from(([127, 255, 255, 255], port)))], Duration::from_millis(600));
+            let mut ports: Vec<_> = found.iter().map(|f| f.port).collect();
+            ports.sort();
+            assert_eq!(ports, [1, 2]);
+        }
     }
 }
