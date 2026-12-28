@@ -2,9 +2,11 @@
 
 mod address;
 mod clipboard;
+mod columns;
 mod dialogs;
 mod files;
 mod places;
+mod preview;
 #[cfg(test)]
 mod tests;
 pub mod theme;
@@ -15,7 +17,9 @@ use clipboard::Clipboard;
 use dialogs::{Answer, ConnectionForm, Dialog, Dropped, Sharing};
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
-use files::{Can, FileList, Sort, count};
+use columns::{Columns, Side};
+use preview::Preview;
+use files::{Can, Counter, FileList, Sort, count};
 use zipline::link::discover::Finder;
 use places::{Nearby, Place, kind_icon};
 use std::collections::HashMap;
@@ -57,6 +61,10 @@ pub enum Action {
     CopyPath,
     Properties,
     SelectAll,
+    /// Show or hide the quick preview.
+    Preview,
+    /// Folders side by side, or one list.
+    Columns(bool),
     Copy,
     Cut,
     Paste,
@@ -149,6 +157,13 @@ pub struct App {
     /// Ctrl+V has been handled when it was pressed, so letting go of it means nothing.
     pasted: bool,
 
+    columns: Columns,
+    /// What is shown for the selected file.
+    preview: Option<Preview>,
+    quick_look: bool,
+    look_counter: Counter,
+    /// Select the first entry of the folder that is being opened.
+    enter: bool,
     quick: Vec<Place>,
     drives: Vec<Entry>,
     new_drives: Option<Receiver<Vec<Entry>>>,
@@ -213,6 +228,11 @@ impl App {
             results: None,
             clipboard: None,
             pasted: false,
+            columns: Columns::default(),
+            preview: None,
+            quick_look: false,
+            look_counter: Counter::default(),
+            enter: false,
             quick: places::quick_places(),
             drives: vec![],
             new_drives: None,
@@ -378,14 +398,25 @@ impl App {
         if l.dir.is_empty() && l.conn.is_none() {
             self.drives = l.entries.clone();
         }
+        let has_store = self.store.is_some();
         self.store = Some(l.store);
         self.conn = l.conn;
         self.dir = l.dir;
         self.error = None;
         if stays {
+            self.columns.clear();
             self.files.refresh(l.entries);
         } else {
-            self.files = FileList::new(l.entries, self.files.sort, self.settings.show_hidden, false);
+            let new = FileList::new(l.entries, self.files.sort, self.settings.show_hidden, false);
+            let mut old = std::mem::replace(&mut self.files, new);
+            if before.conn.as_ref().map(|c| &c.id) != self.conn.as_ref().map(|c| &c.id) {
+                self.columns.clear();
+            } else if self.settings.columns && has_store {
+                old.counter = Default::default();
+                old.scroll_to(old.offset);
+                self.columns.keep(before.dir.clone(), old);
+                offset = offset.or(self.columns.take_offset(&self.dir));
+            }
             // Something was typed into the search box while the folder was loading.
             self.results = None;
             if !self.query.trim().is_empty() {
@@ -393,12 +424,15 @@ impl App {
             }
         }
         if !self.select_next.is_empty() {
-            self.files.select_paths(&std::mem::take(&mut self.select_next), true);
+            self.files.select_paths(&std::mem::take(&mut self.select_next), offset.is_none());
         } else if came_up && !stays {
             self.files.select_paths(&[before.dir], offset.is_none());
         }
         if let Some(y) = offset {
             self.files.scroll_to(y);
+        }
+        if std::mem::take(&mut self.enter) && !self.files.has_selection() {
+            self.files.key(Key::Home, false);
         }
         // A web link has exactly one file, so there is nothing to choose.
         if self.conn.as_ref().is_some_and(|c| c.kind == Kind::Http) {
@@ -503,7 +537,7 @@ impl App {
                         self.notice = Some((format!("{e}"), true));
                     }
                 }
-                _ => self.notice = Some(("This file is on another computer. Press Copy, then paste it into a folder of this one to open it.".into(), false)),
+                _ => self.notice = Some(("This file is on another computer. Press Space for a preview, or copy it to this one to open it.".into(), false)),
             },
             Action::Rename => match (self.no_change(), self.list().chosen().as_slice(), self.store.clone()) {
                 (Some(why), ..) => self.notice = Some((why.into(), false)),
@@ -520,6 +554,11 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            Action::Preview => self.quick_look = !self.quick_look && self.list().single().is_some(),
+            Action::Columns(on) => {
+                self.settings.columns = on;
+                self.save();
             }
             Action::CopyPath => {
                 let l: Vec<String> = self.list().chosen().into_iter().map(|e| e.path).collect();
@@ -853,6 +892,9 @@ impl App {
             nav(ui, icon::ARROW_RIGHT, "Forward", self.position + 1 < self.history.len(), Action::Forward);
             nav(ui, icon::ARROW_UP, "Up one folder", self.parent(&self.dir).is_some(), Action::Up);
             nav(ui, icon::ARROW_CLOCKWISE, "Refresh", self.store.is_some(), Action::Refresh);
+            let on = self.settings.columns;
+            let (ic, label) = if on { (icon::LIST, "Show as a list") } else { (icon::COLUMNS, "Show as columns") };
+            nav(ui, ic, label, true, Action::Columns(!on));
             ui.add_space(4.0);
 
             let search_width = (ui.available_width() * 0.3).clamp(190.0, 320.0);
@@ -1087,17 +1129,24 @@ impl App {
             }
             let recycle = change && self.conn.as_ref().is_none_or(|c| c.kind == Kind::Smb) && self.recycle.as_ref().is_some_and(|r| r.1);
             let can = Can { paste: can_paste, change, recycle };
-            let list = self.list();
+            let side_by_side = self.settings.columns && !searching;
+            let nothing = self.list().len() == 0;
             let height = ui.available_height() - 28.0;
             ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                 ui.set_min_size(vec2(ui.available_width(), height));
-                if list.len() == 0 && !searching && !busy && !failed {
+                if nothing && !side_by_side && !searching && !busy && !failed {
                     let at = pos2(ui.max_rect().center().x, ui.max_rect().top() + 70.0);
                     ui.painter().text(at, Align2::CENTER_CENTER, "This folder is empty", TextStyle::Body.resolve(ui.style()), colors(ui).muted);
                 }
-                list.ui(ui, store.as_ref().filter(|_| countable), can, folder, actions);
+                if side_by_side {
+                    self.columns_ui(ui, can, actions);
+                } else {
+                    let list = self.list();
+                    list.compact = false;
+                    list.ui(ui, store.as_ref().filter(|_| countable), can, folder, actions);
+                }
             });
-            status.insert(0, list.summary());
+            status.insert(0, self.list().summary());
             if self.opening {
                 status.push("Opening…".into());
             }
@@ -1111,6 +1160,115 @@ impl App {
         });
     }
 
+    /// The folders on the way here, the open folder, and what is selected in it.
+    fn columns_ui(&mut self, ui: &mut Ui, can: Can, actions: &mut Vec<Action>) {
+        let Some(store) = self.store.clone() else { return };
+        let countable = Some(&store).filter(|_| self.countable());
+        let mut way = vec![self.dir.clone()];
+        while let Some(up) = self.parent(way.last().unwrap()).filter(|up| way.len() < 30 && !way.contains(up)) {
+            way.push(up);
+        }
+        way.reverse();
+        let chosen = self.files.single().cloned();
+        let (sort, hidden) = (self.files.sort, self.settings.show_hidden);
+        let (room, height) = (ui.available_width(), ui.available_height() - 12.0);
+        let now = (self.dir.clone(), chosen.as_ref().map(|e| e.path.clone()).unwrap_or_default());
+        let moved = self.columns.shown != now;
+        self.columns.shown = now;
+        let title = |dir: &str| dir.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).map(str::to_string);
+        let top = self.place();
+        ScrollArea::horizontal().id_salt("columns").auto_shrink(false).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let column = |ui: &mut Ui, id: &str, width: f32, name: &str, add: &mut dyn FnMut(&mut Ui)| {
+                    ui.push_id(id, |ui| {
+                        ui.allocate_ui_with_layout(vec2(width, height), Layout::top_down(Align::Min), |ui| {
+                            ui.set_min_size(vec2(width, height));
+                            ui.set_max_width(width);
+                            if !name.is_empty() {
+                                ui.add(Label::new(RichText::new(files::shown(name)).small().color(colors(ui).muted)).truncate());
+                            }
+                            add(ui);
+                        });
+                    });
+                };
+                let mut clicked = None;
+                let mut side = |ui: &mut Ui, columns: &mut Columns, dir: &str, way: Option<&str>| {
+                    let ctx = ui.ctx().clone();
+                    column(ui, dir, columns::WIDTH, &title(dir).unwrap_or_else(|| top.clone()), &mut |ui| match columns.side(&store, dir, sort, hidden, &ctx) {
+                        Side::Ready(l) if l.len() == 0 => {
+                            ui.weak("This folder is empty");
+                        }
+                        Side::Ready(l) => clicked = l.side_ui(ui, way).or(clicked.take()),
+                        Side::Failed(e) => {
+                            ui.add(Label::new(RichText::new(e.as_str()).small().color(colors(ui).bad)).wrap());
+                        }
+                        Side::Loading(_) => {
+                            ui.spinner();
+                        }
+                    });
+                    ui.separator();
+                };
+                for pair in way.windows(2) {
+                    side(ui, &mut self.columns, &pair[0], Some(&pair[1]));
+                }
+                self.files.compact = true;
+                let files = &mut self.files;
+                column(ui, &self.dir, columns::WIDTH, &title(&self.dir).unwrap_or_else(|| top.clone()), &mut |ui| {
+                    if files.len() == 0 {
+                        ui.weak("This folder is empty");
+                    }
+                    files.ui(ui, countable, can, |_| String::new(), actions);
+                });
+                ui.separator();
+                match &chosen {
+                    Some(e) if e.is_dir => side(ui, &mut self.columns, &e.path, None),
+                    Some(e) => {
+                        let width = (room - (columns::WIDTH + 20.0) * way.len() as f32).clamp(300.0, 640.0);
+                        let p = match &mut self.preview {
+                            Some(p) if p.is_of(e) => p,
+                            p => p.insert(Preview::new(e.clone())),
+                        };
+                        column(ui, "preview", width, "", &mut |ui| p.ui(ui, Some(&store), countable, &mut Default::default()));
+                    }
+                    None => {}
+                }
+                if moved {
+                    ui.scroll_to_cursor(Some(Align::Max));
+                }
+                if let Some(e) = clicked {
+                    // Its column becomes the open folder.
+                    actions.push(Action::Location(e.path));
+                }
+            });
+        });
+    }
+
+    /// A large preview over the list, until Space or Escape is pressed.
+    fn quick_look_ui(&mut self, ctx: &Context) {
+        let Some(e) = self.list().single().cloned().filter(|_| self.quick_look && self.dialog.is_none()) else {
+            self.quick_look &= self.dialog.is_none() && self.opening;
+            return;
+        };
+        let (store, countable) = (self.store.clone(), self.countable());
+        let p = match &mut self.preview {
+            Some(p) if p.is_of(&e) => p,
+            p => p.insert(Preview::new(e.clone())),
+        };
+        let screen = ctx.content_rect();
+        let size = screen.size() * vec2(0.72, 0.82);
+        let mut open = true;
+        let frame = Frame::window(&ctx.global_style()).inner_margin(Margin::same(16));
+        Window::new("Quick preview").title_bar(false).resizable(false).frame(frame).fixed_rect(Rect::from_center_size(screen.center(), size)).order(Order::Foreground).show(ctx, |ui| {
+            ui.set_min_size(ui.available_size());
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
+                open = !icon_button(ui, icon::X, "Close (Space)", true);
+            });
+            p.ui(ui, store.as_ref(), store.as_ref().filter(|_| countable), &mut self.look_counter);
+        });
+        self.quick_look = open;
+    }
+
     fn keys(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
         // Whatever is typed belongs to an open dialog or menu.
         if self.dialog.is_some() || ctx.any_popup_open() {
@@ -1120,6 +1278,7 @@ impl App {
         // Otherwise the keys belong to the button that has the focus.
         let focus = ctx.memory(|m| m.focused());
         let free = focus.is_none() || focus == self.list().focused;
+        let side_by_side = free && self.settings.columns && self.results.is_none();
         for e in ctx.input(|i| i.events.clone()) {
             match e {
                 Event::Key { key, pressed: true, modifiers: m, .. } => match key {
@@ -1131,6 +1290,14 @@ impl App {
                     _ if typing => {}
                     Key::ArrowLeft if m.alt => actions.push(Action::Back),
                     Key::ArrowRight if m.alt => actions.push(Action::Forward),
+                    Key::ArrowLeft if side_by_side => actions.push(Action::Up),
+                    Key::ArrowRight if side_by_side => {
+                        if let Some(e) = self.files.single().filter(|e| e.is_dir) {
+                            actions.push(Action::Open(e.path.clone()));
+                            self.enter = true;
+                        }
+                    }
+                    Key::Escape if self.quick_look => self.quick_look = false,
                     Key::ArrowUp if m.alt => actions.push(Action::Up),
                     Key::A if m.command => actions.push(Action::SelectAll),
                     Key::Escape if self.results.is_some() => actions.push(Action::StopSearch),
@@ -1162,6 +1329,7 @@ impl App {
                 }
                 Event::Copy if !typing => actions.push(Action::Copy),
                 Event::Cut if !typing => actions.push(Action::Cut),
+                Event::Text(t) if free && t == " " && !self.list().is_typing() => actions.push(Action::Preview),
                 Event::Text(t) if free => self.list().type_to_select(&t),
                 Event::PointerButton { button: PointerButton::Extra1, pressed: true, .. } => actions.push(Action::Back),
                 Event::PointerButton { button: PointerButton::Extra2, pressed: true, .. } => actions.push(Action::Forward),
@@ -1310,6 +1478,7 @@ impl App {
         for a in actions {
             self.act(a);
         }
+        self.quick_look_ui(&ctx);
         if let Some(d) = &mut self.dialog {
             let sharing = self.server.as_ref().map(|(s, code)| {
                 ctx.request_repaint_after(Duration::from_secs(1));

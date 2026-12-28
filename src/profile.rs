@@ -162,6 +162,8 @@ pub struct Settings {
     pub connections: Vec<Profile>,
     pub options: crate::engine::Options,
     pub show_hidden: bool,
+    /// Folders side by side instead of one list.
+    pub columns: bool,
     /// Last local folder. Only the first one is used now.
     pub folders: [String; 2],
     /// The folder other computers may connect to while sharing is on.
@@ -173,7 +175,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { connections: vec![], options: Default::default(), show_hidden: false, folders: Default::default(), share_folder: String::new(), share_more: vec![], share_writable: false }
+        Self { connections: vec![], options: Default::default(), show_hidden: false, columns: false, folders: Default::default(), share_folder: String::new(), share_more: vec![], share_writable: false }
     }
 }
 

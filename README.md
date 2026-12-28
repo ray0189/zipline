@@ -17,6 +17,10 @@ It works like Windows Explorer: folders, drives and other computers on the left,
 - **Copy:** select files, press **Copy** (or Ctrl+C), open the folder where they should go, press **Paste** (Ctrl+V).
   **Cut** moves them. Files can also be dropped into the window.
 - **Details:** rest the mouse on a file or folder to see everything about it, including how big a folder is.
+- **Quick preview:** select a file and press Space to see pictures, camera RAW photos and text. The arrow keys
+  go on to the next file, Space closes it. This works for other computers too.
+- **Columns:** the button next to Refresh shows folders side by side, as on a Mac, with a preview on the right.
+  The left and right arrow keys move between them.
 - **Right-click** for Open, Rename (F2), Delete (Del), Copy path and Properties. On this PC, Delete uses the
   Recycle Bin. On other computers and network drives there is none, so it is permanent there; Zipline asks first.
 - **Search:** type in the box at the top right. It looks into subfolders too, also on other computers.

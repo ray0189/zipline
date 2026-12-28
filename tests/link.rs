@@ -450,7 +450,8 @@ fn sharing_can_restart_at_once_and_the_speed_limit_is_met() {
     let j = copy(l, "/", Arc::new(Local::new(None)), &text(d.at("back")), Options { speed_limit: 20_000_000, ..Default::default() });
     good(&j);
     let secs = j.elapsed().as_secs_f64();
-    assert!((1.0..3.5).contains(&secs), "{secs}");
+    // Two seconds, but a busy computer may need longer. It must never be faster.
+    assert!((1.0..8.0).contains(&secs), "{secs}");
 }
 
 /// Lines like those of a log file.

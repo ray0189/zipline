@@ -14,6 +14,7 @@ struct Window {
     app: App,
     root: PathBuf,
     copied: String,
+    width: f32,
     _turn: MutexGuard<'static, ()>,
 }
 
@@ -55,13 +56,13 @@ impl Window {
         let ctx = Context::default();
         theme::apply(&ctx);
         let settings = Settings { folders: [root.to_string_lossy().into_owned(), String::new()], ..Default::default() };
-        let mut w = Self { app: App::with_settings(ctx.clone(), settings), ctx, root, copied: String::new(), _turn: turn };
+        let mut w = Self { app: App::with_settings(ctx.clone(), settings), ctx, root, copied: String::new(), width: 1000.0, _turn: turn };
         w.settle();
         w
     }
 
     fn input(&mut self, input: RawInput) {
-        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))), ..input };
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 700.0))), ..input };
         let mut out = self.ctx.run_ui(input, |ui| self.app.show(ui));
         // There is no screen that would need them.
         out.textures_delta.clear();
@@ -69,6 +70,38 @@ impl Window {
             if let OutputCommand::CopyText(t) = c {
                 self.copied = t;
             }
+        }
+    }
+
+    /// Click on the entry with this name in one of the columns that lead to the open folder or away from it.
+    fn click_side(&mut self, name: &str) {
+        self.ctx.enable_accesskit();
+        let mut at = None;
+        for _ in 0..3 {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 700.0))), ..Default::default() };
+            let out = self.ctx.run_ui(input, |ui| self.app.show(ui));
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            at = nodes.iter().filter(|(_, n)| n.role() == accesskit::Role::ListBoxOption && n.label() == Some(name)).find_map(|(_, n)| n.bounds()).or(at);
+        }
+        let b = at.expect("the entry is not in a column");
+        let pos = pos2((b.x0 + 30.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.input(RawInput { events: vec![Event::PointerMoved(pos)], ..Default::default() });
+        self.input(RawInput { events: vec![button(true)], ..Default::default() });
+        self.send(vec![button(false)]);
+    }
+
+    /// What the preview shows, once it is there.
+    fn previewed(&mut self) -> String {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.input(RawInput::default());
+            let t = self.app.preview.as_ref().map(|p| p.describe()).unwrap_or_default();
+            if !t.is_empty() {
+                return t;
+            }
+            assert!(Instant::now() < end, "no preview");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -532,4 +565,75 @@ fn renaming_and_deleting() {
     w.app.list().select_all();
     w.app.act(Action::Delete { forever: true });
     assert!(w.app.dialog.is_none() && w.notice().contains("Drives"));
+}
+
+#[test]
+fn space_shows_a_quick_preview() {
+    let mut w = Window::new("preview", &["a.txt", "b.txt", "dir/c.txt", "e.bin"]);
+    image::RgbImage::new(40, 30).save(w.root.join("d.png")).unwrap();
+    fs::write(w.root.join("e.bin"), [0; 99]).unwrap();
+    w.send(vec![plain(Key::F5)]);
+    let space = || vec![plain(Key::Space), Event::Text(" ".into())];
+    w.select(&["a.txt"]);
+    w.send(space());
+    assert!(w.app.quick_look);
+    assert_eq!(w.previewed(), "text a.txt");
+    // The arrow keys go on to the next file.
+    w.send(vec![plain(Key::ArrowDown)]);
+    assert_eq!((w.previewed().as_str(), w.app.quick_look), ("text b.txt", true));
+    w.send(vec![plain(Key::ArrowDown)]);
+    assert_eq!(w.previewed(), "picture 40x30");
+    w.send(vec![plain(Key::ArrowDown)]);
+    assert_eq!(w.previewed(), "There is no preview for this type of file");
+    w.send(vec![plain(Key::Escape)]);
+    assert!(!w.app.quick_look);
+    w.select(&["dir"]);
+    w.send(space());
+    assert!(w.app.quick_look);
+    w.send(space());
+    assert!(!w.app.quick_look);
+    // A name with a space can still be typed.
+    w.send(vec![Event::Text("b".into()), Event::Text(" ".into())]);
+    assert!(!w.app.quick_look);
+}
+
+#[test]
+fn columns_show_the_way_and_what_is_next() {
+    let mut w = Window::new("columns", &["a.txt", "dir/sub/deep/x.txt", "dir/y.txt", "other/z.txt"]);
+    // Room for all columns, so that everything can be clicked.
+    w.width = 6000.0;
+    w.app.act(Action::Columns(true));
+    assert!(Settings::load().columns, "it is remembered");
+    w.select(&["dir"]);
+    w.settle();
+    // Right goes into the folder, left goes back out.
+    w.send(vec![plain(Key::ArrowRight)]);
+    assert_eq!((w.app.dir.clone(), w.selected()), (w.path("dir"), vec!["sub".to_string()]));
+    w.send(vec![plain(Key::ArrowRight)]);
+    assert_eq!((w.app.dir.clone(), w.selected()), (w.path("dir/sub"), vec!["deep".to_string()]));
+    w.send(vec![plain(Key::ArrowLeft)]);
+    assert_eq!((w.app.dir.clone(), w.selected()), (w.path("dir"), vec!["sub".to_string()]));
+    // A file in the column next to it.
+    w.click_side("deep");
+    assert_eq!((w.app.dir.clone(), w.selected()), (w.path("dir/sub"), vec!["deep".to_string()]));
+    // One on the way here.
+    w.click_side("y.txt");
+    assert_eq!((w.app.dir.clone(), w.selected()), (w.path("dir"), vec!["y.txt".to_string()]));
+    assert_eq!(w.previewed(), "text dir/y.txt");
+    // Right does nothing on a file.
+    w.send(vec![plain(Key::ArrowRight)]);
+    assert_eq!(w.app.dir, w.path("dir"));
+
+    // Copying works as in the list, and the columns show the result.
+    w.send(vec![Event::Copy]);
+    w.click_side("other");
+    assert!(w.app.clipboard.is_some());
+    assert_eq!((w.app.dir.clone(), w.selected()), (w.path(""), vec!["other".to_string()]));
+    w.send(vec![plain(Key::ArrowRight)]);
+    assert_eq!(w.app.dir, w.path("other"));
+    w.send(vec![Event::Paste(String::new())]);
+    assert_eq!(w.names("other"), ["y.txt", "z.txt"], "{}", w.notice());
+    assert_eq!(w.app.files.len(), 2);
+    w.app.act(Action::Columns(false));
+    w.settle();
 }

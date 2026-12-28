@@ -2,7 +2,7 @@
 
 use super::{Action, theme::*};
 use eframe::egui::*;
-use egui_extras::{Column, TableBuilder};
+use egui_extras::{Column, TableBody, TableBuilder};
 use egui_phosphor::regular as icon;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,8 @@ pub struct FileList {
     /// The row that the Tab key or a screen reader has reached.
     pub focused: Option<Id>,
     pub counter: Counter,
+    /// Only names, for the view with columns.
+    pub compact: bool,
 }
 
 /// Knows what is inside of folders the mouse has rested on.
@@ -227,6 +229,7 @@ impl FileList {
             typed: Default::default(),
             focused: None,
             counter: Counter::default(),
+            compact: false,
         };
         l.arrange();
         l
@@ -400,6 +403,56 @@ impl FileList {
         }
     }
 
+    /// Somebody is typing the start of a name, which can have spaces.
+    pub fn is_typing(&self) -> bool {
+        self.typed.1.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    }
+
+    /// The only selected entry.
+    pub fn single(&self) -> Option<&Entry> {
+        self.selected.iter().next().filter(|_| self.selected.len() == 1).map(|&i| &self.entries[i])
+    }
+
+    /// Show it as a column next to the open folder. `way` is the entry that leads there. Returns the entry
+    /// that was clicked.
+    pub fn side_ui(&mut self, ui: &mut Ui, way: Option<&str>) -> Option<Entry> {
+        let c = colors(ui);
+        let mut area = ScrollArea::vertical().id_salt("side").auto_shrink(false);
+        // Scrolled to where it was as the open folder, or else to the way.
+        match self.scroll.take() {
+            Some(Scroll::To(y)) if y > 0.0 => area = area.vertical_scroll_offset(y),
+            Some(_) => {
+                let at = self.rows.iter().position(|&i| Some(self.entries[i].path.as_str()) == way).unwrap_or(0) as f32 * PITCH;
+                area = area.vertical_scroll_offset((at - ui.available_height() / 2.0).max(0.0));
+            }
+            None => {}
+        }
+        let mut clicked = None;
+        ui.spacing_mut().item_spacing.y = PITCH - ROW;
+        let out = area.show_rows(ui, ROW, self.rows.len(), |ui, range| {
+            for &i in &self.rows[range] {
+                let e = &self.entries[i];
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                r.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, way == Some(e.path.as_str()), &e.name));
+                if way == Some(e.path.as_str()) {
+                    ui.painter().rect_filled(rect, 4, c.selected.gamma_multiply(0.6));
+                } else if r.hovered() {
+                    ui.painter().rect_filled(rect, 4, c.hover);
+                }
+                ui.scope_builder(UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 0.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    let (ic, color) = if e.is_dir { (icon::FOLDER, c.folder) } else { (file_icon(&e.name), c.muted) };
+                    ui.label(RichText::new(ic).size(17.0).color(color));
+                    ui.add(Label::new(shown(&e.name)).truncate().selectable(false).show_tooltip_when_elided(false));
+                });
+                if r.on_hover_text(shown(&e.name)).clicked() {
+                    clicked = Some(e.clone());
+                }
+            }
+        });
+        self.offset = out.state.clamped_offset().y;
+        clicked
+    }
+
     /// What Enter does with the selection.
     pub fn open_selected(&self, actions: &mut Vec<Action>) {
         if let [one] = self.chosen().as_slice() {
@@ -429,11 +482,15 @@ impl FileList {
         if self.is_results {
             columns.push(("Folder", Sort::Folder));
         }
-        columns.push(("Date modified", Sort::Date));
-        if width > if self.is_results { 760.0 } else { 540.0 } {
+        if !self.compact {
+            columns.push(("Date modified", Sort::Date));
+        }
+        if !self.compact && width > if self.is_results { 760.0 } else { 540.0 } {
             columns.push(("Type", Sort::Type));
         }
-        columns.push(("Size", Sort::Size));
+        if !self.compact {
+            columns.push(("Size", Sort::Size));
+        }
 
         self.page = ((area.height() - 30.0) / PITCH).max(1.0) as usize;
         let mut table = TableBuilder::new(ui)
@@ -463,26 +520,8 @@ impl FileList {
         let (mut clicked, mut menu_on, mut resort) = (None, None, None);
         let mut hovered = false;
         self.focused = None;
-        let out = table
-            .header(26.0, |mut h| {
-                for &(label, by) in &columns {
-                    h.col(|ui| {
-                        let mark = match self.sort {
-                            (s, true) if s == by => icon::CARET_UP,
-                            (s, false) if s == by => icon::CARET_DOWN,
-                            _ => "",
-                        };
-                        let text = RichText::new(format!("{label} {mark}")).small().color(c.muted);
-                        let layout = if by == Sort::Size { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
-                        ui.with_layout(layout, |ui| {
-                            if ui.add(Button::new(text).frame(false)).on_hover_text("Click to sort").clicked() {
-                                resort = Some(by);
-                            }
-                        });
-                    });
-                }
-            })
-            .body(|body| {
+        let compact = self.compact;
+        let show = |body: TableBody<'_>| {
                 body.rows(ROW, self.rows.len(), |mut row| {
                     let i = self.rows[row.index()];
                     let e = &self.entries[i];
@@ -493,7 +532,16 @@ impl FileList {
                                 ui.add_space(4.0);
                                 let (ic, color) = if e.is_dir { (icon::FOLDER, c.folder) } else { (file_icon(&e.name), c.muted) };
                                 ui.label(RichText::new(ic).size(17.0).color(color));
-                                ui.add(Label::new(shown(&e.name)).truncate().show_tooltip_when_elided(false));
+                                if compact && e.is_dir {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(icon::CARET_RIGHT).size(12.0).color(c.muted));
+                                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                            ui.add(Label::new(shown(&e.name)).truncate().show_tooltip_when_elided(false));
+                                        });
+                                    });
+                                } else {
+                                    ui.add(Label::new(shown(&e.name)).truncate().show_tooltip_when_elided(false));
+                                }
                             }
                             Sort::Folder => {
                                 let f = folder(e);
@@ -532,6 +580,9 @@ impl FileList {
                         details_ui(ui, e, store, &mut self.counter);
                     });
                     r.context_menu(|ui| {
+                        // The entry under the mouse is selected by the time the menu is used.
+                        let one = !self.selected.contains(&i) || self.selected.len() == 1;
+                        menu_item(ui, icon::EYE, "Quick preview", one, Action::Preview, actions);
                         menu_item(ui, icon::FOLDER_OPEN, "Open", true, if e.is_dir { Action::Open(e.path.clone()) } else { Action::OpenFile(e.path.clone()) }, actions);
                         if self.is_results {
                             menu_item(ui, icon::MAP_PIN, "Open file location", true, Action::Location(e.path.clone()), actions);
@@ -541,8 +592,6 @@ impl FileList {
                         menu_item(ui, icon::COPY, "Copy", true, Action::Copy, actions);
                         menu_item(ui, icon::CLIPBOARD, "Paste", can_paste, Action::Paste, actions);
                         ui.separator();
-                        // The entry under the mouse is selected by the time the menu is used.
-                        let one = !self.selected.contains(&i) || self.selected.len() == 1;
                         menu_item(ui, icon::PENCIL_SIMPLE, "Rename", can_change && one, Action::Rename, actions);
                         menu_item(ui, icon::TRASH, "Delete", can_change, Action::Delete { forever: false }, actions);
                         if can_recycle {
@@ -554,7 +603,30 @@ impl FileList {
                         menu_item(ui, icon::INFO, "Properties", one, Action::Properties, actions);
                     });
                 });
-            });
+        };
+        let out = if compact {
+            table.body(show)
+        } else {
+            table.header(26.0, |mut h| {
+                for &(label, by) in &columns {
+                    h.col(|ui| {
+                        let mark = match self.sort {
+                            (s, true) if s == by => icon::CARET_UP,
+                            (s, false) if s == by => icon::CARET_DOWN,
+                            _ => "",
+                        };
+                        let text = RichText::new(format!("{label} {mark}")).small().color(c.muted);
+                        let layout = if by == Sort::Size { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
+                        ui.with_layout(layout, |ui| {
+                            if ui.add(Button::new(text).frame(false)).on_hover_text("Click to sort").clicked() {
+                                resort = Some(by);
+                            }
+                        });
+                    });
+                }
+            })
+                .body(show)
+        };
         self.offset = out.state.clamped_offset().y;
         if !hovered {
             self.counter.now = None;
