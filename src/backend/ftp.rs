@@ -265,6 +265,15 @@ impl Backend for Ftp {
         self.run(|s| s.rmdir(path))
     }
 
+    fn rename(&self, entry: &Entry, to: &str) -> Result<()> {
+        check(&entry.path)?;
+        check(to)?;
+        if self.stat(to).is_ok() {
+            return Err(super::taken());
+        }
+        self.run(|s| s.rename(&entry.path, &to.to_string()))
+    }
+
     fn open_read(&self, path: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>> {
         check(path)?;
         if len == 0 {

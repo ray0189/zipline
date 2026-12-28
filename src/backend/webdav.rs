@@ -140,6 +140,14 @@ impl Backend for WebDav {
         send(self.req("DELETE", path, true)?).map(drop)
     }
 
+    fn rename(&self, entry: &Entry, to: &str) -> Result<()> {
+        if self.stat(to).is_ok() {
+            return Err(super::taken());
+        }
+        let to = self.url(to, entry.is_dir)?;
+        send(self.req("MOVE", &entry.path, entry.is_dir)?.header("Destination", to.as_str()).header("Overwrite", "F")).map(drop)
+    }
+
     fn open_read(&self, path: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>> {
         get_range(self.req("GET", path, false)?, offset, len, false)
     }

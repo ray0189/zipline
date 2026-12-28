@@ -233,3 +233,39 @@ pub fn load_password(id: &str) -> Option<String> {
 pub fn delete_password(id: &str) {
     unsafe { CredDeleteW(target(id).as_ptr(), CRED_TYPE_GENERIC, 0) };
 }
+
+/// Move to the Recycle Bin. Windows asks if something is too large for it.
+pub fn recycle(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::*;
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // Longer paths are cut off by Windows here, which could hit something else.
+    if !path.is_absolute() || from.len() > 258 || from.contains(&0) {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "The path is too long for the Recycle Bin. Use \"Delete permanently\""));
+    }
+    // `?` and `*` would be patterns, but cannot be part of a name. The list ends with an empty entry.
+    from.extend([0, 0]);
+    // SAFETY: zeros are valid for all fields, and `from` ends with two zeros and outlives the call.
+    let (code, aborted) = unsafe {
+        let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.as_ptr();
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT | FOF_NOERRORUI) as _;
+        (SHFileOperationW(&mut op), op.fAnyOperationsAborted != 0)
+    };
+    if code == 0 && !aborted && std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let why = if aborted { "It was not deleted" } else { "It could not be moved to the Recycle Bin. It may be open in another program" };
+    Err(io::Error::other(why))
+}
+
+/// Open a file with the program that belongs to it.
+pub fn open_file(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let none = std::ptr::null();
+    // SAFETY: the path ends with a zero and outlives the call.
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), none, file.as_ptr(), none, none, 1) };
+    // Numbers up to 32 are errors.
+    if r as usize > 32 { Ok(()) } else { Err(io::Error::other("No program could open this file")) }
+}

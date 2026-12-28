@@ -454,3 +454,82 @@ fn several_shared_folders_are_remembered_and_old_settings_load() {
     w.app.settings.share_more = vec!["b".into()];
     assert_eq!(w.app.share_folders(), ["a", "b"]);
 }
+
+#[test]
+fn resting_on_a_folder_shows_how_big_it_is() {
+    let mut w = Window::new("hover", &["dir/a.txt", "dir/sub/deep/b.txt", "z.txt"]);
+    let bytes = "dir/a.txt".len() + "dir/sub/deep/b.txt".len();
+    // The first row is the folder.
+    let row = (0..700).step_by(4).map(|y| pos2(400.0, y as f32)).find(|&p| {
+        w.send(vec![Event::PointerMoved(p)]);
+        w.send(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        w.send(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }]);
+        w.selected() == ["dir"]
+    });
+    let at = row.expect("the folder can be clicked");
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut time = 100.0;
+    // Tooltips only come when the mouse has moved there and then rests.
+    w.input(RawInput { time: Some(time), events: vec![Event::PointerMoved(at + vec2(3.0, 0.0))], ..Default::default() });
+    let path = w.path("dir");
+    while w.app.files.counter.known(&path).is_none() {
+        assert!(Instant::now() < end, "the folder was not counted");
+        time += 1.0;
+        w.input(RawInput { time: Some(time), ..Default::default() });
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let c = w.app.files.counter.known(&path).unwrap();
+    assert_eq!((c.files, c.folders, c.bytes as usize, c.skipped), (2, 2, bytes, 0));
+}
+
+#[test]
+fn renaming_and_deleting() {
+    let mut w = Window::new("change", &["a.txt", "b.txt", "dir/sub/c.txt", "dir/d.txt"]);
+    w.select(&["a.txt"]);
+    w.send(vec![plain(Key::F2)]);
+    assert!(matches!(&w.app.dialog, Some(Dialog::Rename { name, .. }) if name == "a.txt"));
+    let wait = |w: &mut Window| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while w.app.renaming.is_some() || matches!(w.app.dialog, Some(Dialog::Deleting(_))) {
+            assert!(Instant::now() < end);
+            w.input(RawInput::default());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        w.settle();
+    };
+    w.app.answer(Answer::Rename("b.txt".into()));
+    wait(&mut w);
+    assert!(w.notice().contains("already something with this name"));
+    assert_eq!(w.names(""), ["a.txt", "b.txt", "dir"]);
+    w.app.act(Action::Rename);
+    w.app.answer(Answer::Rename("A.TXT".into()));
+    wait(&mut w);
+    assert_eq!((w.names(""), w.selected()), (vec!["A.TXT".to_string(), "b.txt".into(), "dir".into()], vec!["A.TXT".to_string()]));
+
+    // Nothing happens before the question is answered.
+    w.select(&["dir"]);
+    w.send(vec![plain(Key::Delete)]);
+    assert!(matches!(&w.app.dialog, Some(Dialog::Delete { items, .. }) if items.len() == 1));
+    w.send(vec![plain(Key::Escape)]);
+    assert!(w.app.dialog.is_none() && w.names("").len() == 3);
+    w.app.act(Action::Delete { forever: true });
+    w.input(RawInput::default());
+    w.app.answer(Answer::DeleteItems);
+    wait(&mut w);
+    assert_eq!((w.names(""), w.app.files.len()), (vec!["A.TXT".to_string(), "b.txt".into()], 2));
+
+    w.select(&["A.TXT"]);
+    w.app.act(Action::CopyPath);
+    w.input(RawInput::default());
+    assert_eq!(w.copied, w.path("A.TXT"));
+    w.app.act(Action::Properties);
+    w.input(RawInput::default());
+    assert!(matches!(w.app.dialog, Some(Dialog::Properties { .. })));
+    w.app.dialog = None;
+    // Drives stay what they are.
+    w.app.act(Action::Local(String::new()));
+    w.settle();
+    w.app.list().select_all();
+    w.app.act(Action::Delete { forever: true });
+    assert!(w.app.dialog.is_none() && w.notice().contains("Drives"));
+}

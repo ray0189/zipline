@@ -50,7 +50,8 @@ case ${1:-} in
         (umask 022; ZIPLINE_CONFIG=$here/config exec nohup "$here/zipline-cli" share "$@" --keep-code >"$log" 2>&1 </dev/null) &
         echo $! >"$pidfile"
         tries=0
-        while [ "$tries" -lt 10 ] && running && ! grep "^Code" "$log" >/dev/null; do
+        # Right after the start, it is still this script for a moment. So only the end of the process counts.
+        while [ "$tries" -lt 10 ] && kill -0 "$(cat "$pidfile")" 2>/dev/null && ! grep "^Code" "$log" >/dev/null; do
             sleep 1
             tries=$((tries + 1))
         done

@@ -4,10 +4,12 @@ use super::{Action, theme::*};
 use eframe::egui::*;
 use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
-use zipline::backend::Entry;
+use zipline::backend::{Entry, Store};
 use zipline::fmt_bytes;
+use zipline::search::Search;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sort {
@@ -47,6 +49,102 @@ pub struct FileList {
     typed: (String, Option<Instant>),
     /// The row that the Tab key or a screen reader has reached.
     pub focused: Option<Id>,
+    pub counter: Counter,
+}
+
+/// Knows what is inside of folders the mouse has rested on.
+#[derive(Default)]
+pub struct Counter {
+    known: HashMap<String, Contents>,
+    /// The folder that is being counted, while the mouse is on it.
+    now: Option<(String, Search)>,
+}
+
+impl Counter {
+    #[cfg(test)]
+    pub fn known(&self, path: &str) -> Option<Contents> {
+        self.known.get(path).copied()
+    }
+
+    /// What is inside of a folder, and whether that is all. Starts counting if nobody has yet.
+    pub fn look(&mut self, path: &str, store: &Store, ctx: &Context) -> (Contents, bool) {
+        if let Some(c) = self.known.get(path) {
+            return (*c, true);
+        }
+        if self.now.as_ref().is_none_or(|c| c.0 != path) {
+            let ctx = ctx.clone();
+            self.now = Some((path.into(), Search::measure(store.clone(), path.into(), move || ctx.request_repaint())));
+        }
+        let s = &self.now.as_ref().unwrap().1;
+        let done = s.is_done();
+        // The folder itself does not count.
+        let c = Contents { files: s.files(), folders: (s.folders() + s.skipped()).saturating_sub(1), bytes: s.bytes(), skipped: s.skipped() };
+        if done {
+            self.known.insert(path.into(), c);
+            self.now = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        (c, done)
+    }
+}
+
+/// What is possible in the open folder.
+#[derive(Clone, Copy)]
+pub struct Can {
+    pub paste: bool,
+    /// Rename and delete.
+    pub change: bool,
+    /// What is deleted goes to the Recycle Bin.
+    pub recycle: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Contents {
+    pub files: usize,
+    pub folders: usize,
+    pub bytes: u64,
+    /// Folders that could not be opened, so there is more than this.
+    pub skipped: usize,
+}
+
+/// Macs and Windows shares replace characters that Windows does not allow by others that no font has.
+pub fn shown(name: &str) -> Cow<'_, str> {
+    let real = |c: char| match c as u32 {
+        n @ 0xF020..=0xF029 => ['"', '*', ':', '<', '>', '?', '\\', '|', ' ', '.'][n as usize - 0xF020],
+        _ => c,
+    };
+    if name.chars().any(|c| real(c) != c) { name.chars().map(real).collect::<String>().into() } else { name.into() }
+}
+
+/// `rw-r--r--`
+fn fmt_mode(mode: u32) -> String {
+    (0..9).map(|i| if mode & (0o400 >> i) != 0 { ['r', 'w', 'x'][i % 3] } else { '-' }).collect()
+}
+
+/// Everything known about an entry, line by line.
+fn details(e: &Entry, inside: Option<(Contents, bool)>) -> Vec<(&'static str, String)> {
+    let size = |n: u64| if n < 1000 { fmt_bytes(n) } else { format!("{} ({})", fmt_bytes(n), count(n as usize, "byte", "bytes")) };
+    let mut l = vec![("Type", kind(e))];
+    match inside {
+        Some((c, done)) => {
+            let more = if !done { " so far…" } else if c.skipped > 0 { " or more" } else { "" };
+            l.push(("Size", if done { size(c.bytes) + more } else { fmt_bytes(c.bytes) + more }));
+            l.push(("Contains", format!("{}, {}", count(c.files, "file", "files"), count(c.folders, "folder", "folders"))));
+            if c.skipped > 0 {
+                l.push(("Not counted", format!("{} that could not be opened", count(c.skipped, "folder", "folders"))));
+            }
+        }
+        None if e.is_dir || e.is_link => {}
+        None => l.push(("Size", if e.size_unknown { "unknown".into() } else { size(e.size) })),
+    }
+    l.extend(e.mtime.map(|t| ("Modified", fmt_date(t))).filter(|d| !d.1.is_empty()));
+    l.extend(e.mode.map(|m| ("Permissions", fmt_mode(m))));
+    if e.hidden {
+        l.push(("Hidden", "yes".into()));
+    }
+    l.push(("Location", e.path.clone()));
+    l
 }
 
 fn extension(name: &str) -> String {
@@ -94,6 +192,24 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{s} {}", if n == 1 { one } else { many })
 }
 
+/// The name of an entry, and everything known about it. Folders are only counted with a `store`.
+pub fn details_ui(ui: &mut Ui, e: &Entry, store: Option<&Store>, counter: &mut Counter) {
+    let muted = colors(ui).muted;
+    let inside = store.filter(|_| e.is_dir && !e.is_link).map(|s| counter.look(&e.path, s, ui.ctx()));
+    ui.add(Label::new(bold(shown(&e.name))).wrap());
+    ui.add_space(2.0);
+    Grid::new("details").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+        for (what, value) in details(e, inside) {
+            ui.label(RichText::new(what).small().color(muted));
+            ui.scope(|ui| {
+                ui.set_max_width(320.0);
+                ui.add(Label::new(RichText::new(shown(&value)).small()).wrap());
+            });
+            ui.end_row();
+        }
+    });
+}
+
 impl FileList {
     pub fn new(entries: Vec<Entry>, sort: (Sort, bool), show_hidden: bool, is_results: bool) -> Self {
         let mut l = Self {
@@ -110,6 +226,7 @@ impl FileList {
             page: 10,
             typed: Default::default(),
             focused: None,
+            counter: Counter::default(),
         };
         l.arrange();
         l
@@ -118,6 +235,7 @@ impl FileList {
     /// Show a newer listing of the same folder. Selection and scroll position stay.
     pub fn refresh(&mut self, entries: Vec<Entry>) {
         let old = std::mem::replace(&mut self.entries, entries);
+        self.counter = Counter::default();
         if !self.selected.is_empty() || self.cursor.is_some() {
             let now: HashMap<&str, usize> = self.entries.iter().enumerate().map(|(i, e)| (e.path.as_str(), i)).collect();
             let find = |i: usize| now.get(old[i].path.as_str()).copied();
@@ -180,6 +298,10 @@ impl FileList {
 
     pub fn chosen(&self) -> Vec<Entry> {
         self.rows.iter().filter(|i| self.selected.contains(i)).map(|&i| self.entries[i].clone()).collect()
+    }
+
+    pub fn has_one(&self) -> bool {
+        self.selected.len() == 1
     }
 
     pub fn has_selection(&self) -> bool {
@@ -281,12 +403,13 @@ impl FileList {
     /// What Enter does with the selection.
     pub fn open_selected(&self, actions: &mut Vec<Action>) {
         if let [one] = self.chosen().as_slice() {
-            actions.push(if one.is_dir { Action::Open(one.path.clone()) } else { Action::OpenFile });
+            actions.push(if one.is_dir { Action::Open(one.path.clone()) } else { Action::OpenFile(one.path.clone()) });
         }
     }
 
-    /// `folder` names the folder of a search result.
-    pub fn ui(&mut self, ui: &mut Ui, can_paste: bool, folder: impl Fn(&Entry) -> String, actions: &mut Vec<Action>) {
+    /// `folder` names the folder of a search result. Folders are only counted with a `store`.
+    pub fn ui(&mut self, ui: &mut Ui, store: Option<&Store>, can: Can, folder: impl Fn(&Entry) -> String, actions: &mut Vec<Action>) {
+        let Can { paste: can_paste, change: can_change, recycle: can_recycle } = can;
         let c = colors(ui);
         let area = ui.available_rect_before_wrap();
         // Below the rows, so it only gets the clicks that hit none of them.
@@ -338,6 +461,7 @@ impl FileList {
             None => table,
         };
         let (mut clicked, mut menu_on, mut resort) = (None, None, None);
+        let mut hovered = false;
         self.focused = None;
         let out = table
             .header(26.0, |mut h| {
@@ -369,17 +493,17 @@ impl FileList {
                                 ui.add_space(4.0);
                                 let (ic, color) = if e.is_dir { (icon::FOLDER, c.folder) } else { (file_icon(&e.name), c.muted) };
                                 ui.label(RichText::new(ic).size(17.0).color(color));
-                                ui.add(Label::new(&e.name).truncate());
+                                ui.add(Label::new(shown(&e.name)).truncate().show_tooltip_when_elided(false));
                             }
                             Sort::Folder => {
                                 let f = folder(e);
-                                ui.add(Label::new(RichText::new(&f).color(c.muted)).truncate());
+                                ui.add(Label::new(RichText::new(&f).color(c.muted)).truncate().show_tooltip_when_elided(false));
                             }
                             Sort::Date => {
                                 ui.weak(e.mtime.map(fmt_date).unwrap_or_default());
                             }
                             Sort::Type => {
-                                ui.add(Label::new(RichText::new(kind(e)).color(c.muted)).truncate());
+                                ui.add(Label::new(RichText::new(kind(e)).color(c.muted)).truncate().show_tooltip_when_elided(false));
                             }
                             Sort::Size => {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -397,27 +521,44 @@ impl FileList {
                         self.focused = Some(r.id);
                     }
                     if r.double_clicked() {
-                        actions.push(if e.is_dir { Action::Open(e.path.clone()) } else { Action::OpenFile });
+                        actions.push(if e.is_dir { Action::Open(e.path.clone()) } else { Action::OpenFile(e.path.clone()) });
                     } else if r.clicked() {
                         clicked = Some((i, r.ctx.input(|i| i.modifiers)));
                     } else if r.secondary_clicked() {
                         menu_on = Some(i);
                     }
+                    Tooltip::for_enabled(&r).at_pointer().gap(16.0).width(420.0).show(|ui| {
+                        hovered = true;
+                        details_ui(ui, e, store, &mut self.counter);
+                    });
                     r.context_menu(|ui| {
-                        menu_item(ui, icon::FOLDER_OPEN, "Open", e.is_dir, Action::Open(e.path.clone()), actions);
+                        menu_item(ui, icon::FOLDER_OPEN, "Open", true, if e.is_dir { Action::Open(e.path.clone()) } else { Action::OpenFile(e.path.clone()) }, actions);
                         if self.is_results {
                             menu_item(ui, icon::MAP_PIN, "Open file location", true, Action::Location(e.path.clone()), actions);
                         }
                         ui.separator();
-                        menu_item(ui, icon::COPY, "Copy", true, Action::Copy, actions);
                         menu_item(ui, icon::SCISSORS, "Cut", true, Action::Cut, actions);
+                        menu_item(ui, icon::COPY, "Copy", true, Action::Copy, actions);
                         menu_item(ui, icon::CLIPBOARD, "Paste", can_paste, Action::Paste, actions);
                         ui.separator();
+                        // The entry under the mouse is selected by the time the menu is used.
+                        let one = !self.selected.contains(&i) || self.selected.len() == 1;
+                        menu_item(ui, icon::PENCIL_SIMPLE, "Rename", can_change && one, Action::Rename, actions);
+                        menu_item(ui, icon::TRASH, "Delete", can_change, Action::Delete { forever: false }, actions);
+                        if can_recycle {
+                            menu_item(ui, icon::X, "Delete permanently", can_change, Action::Delete { forever: true }, actions);
+                        }
+                        ui.separator();
                         menu_item(ui, icon::FOLDER_PLUS, "New folder", can_paste, Action::NewFolder, actions);
+                        menu_item(ui, icon::LINK, "Copy path", true, Action::CopyPath, actions);
+                        menu_item(ui, icon::INFO, "Properties", one, Action::Properties, actions);
                     });
                 });
             });
         self.offset = out.state.clamped_offset().y;
+        if !hovered {
+            self.counter.now = None;
+        }
         if let Some((i, m)) = clicked {
             self.click(i, m.shift, m.command);
         }
@@ -440,5 +581,26 @@ pub fn menu_item(ui: &mut Ui, icon: &str, label: &str, enabled: bool, action: Ac
     if r.clicked() {
         actions.push(action);
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn details_say_everything_that_is_known() {
+        let e = Entry { name: "a.jpg".into(), path: "/x/a.jpg".into(), size: 2_500_000, mode: Some(0o640), ..Default::default() };
+        let l = details(&e, None);
+        let get = |what: &str| l.iter().find(|d| d.0 == what).map(|d| d.1.clone());
+        assert_eq!(get("Type").unwrap(), "JPG file");
+        assert!(get("Size").unwrap().ends_with("(2,500,000 bytes)"));
+        assert_eq!((get("Permissions").unwrap().as_str(), get("Modified")), ("rw-r-----", None));
+        let dir = Entry { name: "d".into(), path: "/d".into(), is_dir: true, ..Default::default() };
+        let c = Contents { files: 1, folders: 1234, bytes: 10, skipped: 2 };
+        let l = details(&dir, Some((c, true)));
+        assert!(l.contains(&("Contains", "1 file, 1,234 folders".into())) && l[1].1.ends_with("or more"));
+        assert_eq!(details(&dir, None).len(), 2, "a folder that is not counted shows no size");
+        assert_eq!((shown("iPhone\u{f028}").as_ref(), shown("a\u{f022}b").as_ref(), shown("plain").as_ref()), ("iPhone ", "a:b", "plain"));
     }
 }

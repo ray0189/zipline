@@ -107,6 +107,7 @@ pub(crate) enum Request {
     Finish(u64),
     /// Throw the parts away, or keep them for later.
     Stop { upload: u64, keep: bool },
+    Rename { from: String, to: String },
 }
 
 #[derive(Serialize, Deserialize, Debug)]

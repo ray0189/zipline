@@ -275,6 +275,11 @@ impl Shared {
                 fs::remove_dir(self.target(&p)?)?;
                 Reply::Done
             }
+            Request::Rename { from, to } => {
+                let entry = Entry { path: text(&self.target(&from)?), ..Default::default() };
+                self.disk.rename(&entry, &text(&self.target(&to)?))?;
+                Reply::Done
+            }
             Request::Hash { path, offset, len } => Reply::Hash(hash_range(&self.locate(&path)?, offset, len)?.to_hex().to_string()),
             Request::Begin { file, parts } => {
                 let dst = self.target(&file.path)?;

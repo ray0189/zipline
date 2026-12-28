@@ -1,6 +1,7 @@
 //! Zipline: a parallel file transfer engine with interchangeable storage backends.
 
 pub mod backend;
+pub mod delete;
 pub mod engine;
 pub mod link;
 pub mod os;

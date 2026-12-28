@@ -516,3 +516,43 @@ fn several_folders_appear_side_by_side() {
     assert!(l.put_many(&[NewContents { path: "/x.txt", mtime: None, mode: None, data: b"x", replace: true }], false).unwrap()[0].is_err());
     assert!(Server::start_many(&[d.at("one/files"), d.at("missing")], true, &code, HERE, 0).is_err());
 }
+
+#[test]
+fn files_can_be_renamed_and_deleted() {
+    use zipline::delete::Deletion;
+    let d = Dirs::new("rename");
+    for f in ["a.txt", "b.txt", "dir/x.txt", "dir/sub/y.txt", "dir/sub/z.txt"] {
+        write(d.at("shared").join(f), f.as_bytes());
+    }
+    fs::create_dir_all(d.at("shared/dir/empty")).unwrap();
+    let (s, l) = d.share(true);
+    let l: Store = Arc::new(l);
+    let get = |p: &str| l.list("/").unwrap().into_iter().find(|e| e.path == p).unwrap();
+    l.rename(&get("/a.txt"), "/new.txt").unwrap();
+    assert_eq!(fs::read(d.at("shared/new.txt")).unwrap(), b"a.txt");
+    assert!(l.rename(&get("/new.txt"), "/b.txt").unwrap_err().to_string().contains("already"));
+    assert!(l.rename(&get("/new.txt"), "/../out.txt").is_err() && !d.at("out.txt").exists());
+    assert_eq!(fs::read(d.at("shared/b.txt")).unwrap(), b"b.txt");
+    l.rename(&get("/dir"), "/folder").unwrap();
+    assert!(d.at("shared/folder/sub/y.txt").exists());
+
+    let delete = |l: &Store, items: Vec<Entry>| {
+        let j = Deletion::start(l.clone(), items, false, || {});
+        while !j.is_done() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (j.deleted(), j.failures().0)
+    };
+    // One of them is inside of the other, as search results can be.
+    let inner = l.list("/folder").unwrap().into_iter().find(|e| e.name == "x.txt").unwrap();
+    assert_eq!(delete(&l, vec![get("/folder"), inner]), (6, 0));
+    assert_eq!(l.list("/").unwrap().len(), 2);
+
+    drop((s, l));
+    let (_s, l) = d.share(false);
+    let l: Store = Arc::new(l);
+    let e = l.list("/").unwrap();
+    assert!(l.rename(&e[0], "/c.txt").unwrap_err().to_string().contains("reading only"));
+    assert_eq!(delete(&l, e), (0, 2));
+    assert_eq!(fs::read_dir(d.at("shared")).unwrap().count(), 2);
+}

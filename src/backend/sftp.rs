@@ -326,6 +326,13 @@ impl Backend for Sftp {
         RT.block_on(self.conn()?.sftp.rmdir(path)).map(drop).map_err(sftp_err)
     }
 
+    fn rename(&self, entry: &Entry, to: &str) -> Result<()> {
+        if self.stat(to).is_ok() {
+            return Err(super::taken());
+        }
+        RT.block_on(self.conn()?.sftp.rename(entry.path.as_str(), to)).map(drop).map_err(sftp_err)
+    }
+
     fn open_read(&self, path: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>> {
         let conn = self.conn()?;
         let h = RT.block_on(conn.sftp.open(path, OpenFlags::READ, FileAttributes::empty())).map_err(sftp_err)?;

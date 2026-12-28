@@ -1,16 +1,22 @@
 //! Windows that ask something.
 
-use super::{files::count, theme::*};
+use super::{files::{Counter, count, details_ui, shown}, theme::*};
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
 use std::path::PathBuf;
-use zipline::backend::{Store, sftp::UnknownHost};
+use zipline::backend::{Entry, Store, sftp::UnknownHost};
+use zipline::delete::Deletion;
 use zipline::profile::{Kind, Profile};
 
 pub enum Dialog {
     Connection(Box<ConnectionForm>),
     Trust { host: UnknownHost, profile: Profile, password: String },
     NewFolder { name: String },
+    Rename { entry: Entry, store: Store, name: String },
+    /// Asks before anything is deleted. The store is the one that was open when it asked.
+    Delete { items: Vec<Entry>, store: Store, recycle: bool },
+    Deleting(Deletion),
+    Properties { entry: Entry, store: Option<Store>, counter: Counter },
     /// Files from another program were dropped onto the window.
     Drop(Dropped),
     Share { folders: Vec<String>, writable: bool, error: Option<String> },
@@ -53,6 +59,8 @@ pub enum Answer {
     Delete(String),
     Trust(UnknownHost, Profile, String),
     CreateFolder(String),
+    Rename(String),
+    DeleteItems,
     CopyDropped,
     StartSharing { folders: Vec<String>, writable: bool },
     StopSharing,
@@ -313,6 +321,70 @@ pub fn show(ctx: &Context, dialog: &mut Dialog, sharing: Option<&Sharing>) -> An
                     }
                 });
                 a
+            }
+            Dialog::Rename { entry, store, name } => {
+                ui.heading(bold(format!("Rename \"{}\"", shown(&entry.name))));
+                let r = ui.add(TextEdit::singleline(name).desired_width(380.0).margin(Margin::symmetric(8, 7)));
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if !enter {
+                    r.request_focus();
+                }
+                let new = name.trim();
+                let valid = store.clean_name(new) == new;
+                if !new.is_empty() && !valid {
+                    ui.colored_label(colors(ui).bad, "This name cannot be used there.");
+                }
+                let ok = !new.is_empty() && valid && new != entry.name;
+                let mut a = Answer::Open;
+                ui.horizontal(|ui| {
+                    if primary(ui, "Rename", ok, vec2(90.0, 32.0)) || enter && ok {
+                        a = Answer::Rename(new.to_string());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        a = Answer::Close;
+                    }
+                });
+                a
+            }
+            Dialog::Delete { items, recycle, .. } => {
+                let what = match items.as_slice() {
+                    [one] => format!("\"{}\"", shown(&one.name)),
+                    many => count(many.len(), "item", "items"),
+                };
+                let folders = items.iter().any(|e| e.is_dir && !e.is_link);
+                let bin = if cfg!(windows) { "Recycle Bin" } else { "trash" };
+                ui.add(Label::new(if *recycle { bold(format!("Move {what} to the {bin}?")) } else { bold(format!("Delete {what} permanently?")) }.heading()).wrap());
+                if !*recycle {
+                    let all = if folders { "Everything inside is deleted too. " } else { "" };
+                    ui.label(format!("{all}This cannot be undone."));
+                }
+                ui.add_space(6.0);
+                let mut a = Answer::Open;
+                ui.horizontal(|ui| {
+                    let b = Button::new(RichText::new(format!("{}  Delete", icon::TRASH)).color(colors(ui).bad)).min_size(vec2(100.0, 32.0));
+                    if ui.add(b).clicked() {
+                        a = Answer::DeleteItems;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        a = Answer::Close;
+                    }
+                });
+                a
+            }
+            Dialog::Deleting(d) => {
+                ui.heading(bold("Deleting…"));
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if d.is_cancelled() { "Stopping…".into() } else { format!("{} deleted", count(d.deleted(), "item", "items")) });
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                if ui.add_enabled(!d.is_cancelled(), Button::new("Stop")).clicked() { Answer::Close } else { Answer::Open }
+            }
+            Dialog::Properties { entry, store, counter } => {
+                ui.set_min_width(380.0);
+                details_ui(ui, entry, store.as_ref(), counter);
+                ui.add_space(6.0);
+                if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(Key::Enter)) { Answer::Close } else { Answer::Open }
             }
             Dialog::Drop(d) => {
                 let what = match d.paths.as_slice() {

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -63,9 +64,12 @@ pub fn new_file(mode: Option<u32>) -> OpenOptions {
 pub fn restrict(f: &File, mode: Option<u32>) -> io::Result<()> {
     let Some(mode) = mode else { return Ok(()) };
     let now = f.metadata()?.mode() & 0o777;
-    if now & mode != now {
+    // SAFETY: the name ends with a zero, and without a buffer only the size is returned.
+    let has_acl = unsafe { libc::fgetxattr(f.as_raw_fd(), ACL.as_ptr(), std::ptr::null_mut(), 0) > 0 };
+    let new = final_mode(now, mode, has_acl);
+    if new != now {
         // FAT and some network file systems have fixed permissions.
-        let _ = f.set_permissions(Permissions::from_mode(now & mode));
+        let _ = f.set_permissions(Permissions::from_mode(new));
     }
     Ok(())
 }
@@ -179,14 +183,9 @@ pub fn publish(tmp: &Path, dst: &Path, replace: bool, mode: Option<u32>) -> io::
     if let Some(mode) = mode {
         // Not through an open file, because the owner may lack the permission to read it.
         let now = fs::metadata(tmp)?.mode() & 0o777;
-        if now & mode != now {
-            let _ = fs::set_permissions(tmp, Permissions::from_mode(now & mode));
-        }
-        // A shared folder can give further users access to everything inside of it (access control lists).
-        // The group bits limit what they may do, so the usual 644 would make each new file read-only for
-        // them. Files that were private stay private.
-        if mode & 0o240 == 0o240 && has_acl(tmp) {
-            let _ = fs::set_permissions(tmp, Permissions::from_mode(now & mode | 0o020));
+        let new = final_mode(now, mode, has_acl(tmp));
+        if new != now {
+            let _ = fs::set_permissions(tmp, Permissions::from_mode(new));
         }
     } else if replace && let Ok(old) = fs::metadata(dst) {
         let _ = fs::set_permissions(tmp, Permissions::from_mode(old.mode() & 0o777));
@@ -194,11 +193,22 @@ pub fn publish(tmp: &Path, dst: &Path, replace: bool, mode: Option<u32>) -> io::
     rename(tmp, dst, replace)
 }
 
+const ACL: &std::ffi::CStr = c"system.posix_acl_access";
+
+/// The permissions of a finished file: never more than the original has, with one exception. A shared
+/// folder can give further users access to everything inside of it (access control lists). The group bits
+/// limit what they may do, so the usual 644 would make each new file read-only for them. Files that were
+/// private stay private.
+fn final_mode(now: u32, mode: u32, has_acl: bool) -> u32 {
+    let shared = has_acl && mode & 0o240 == 0o240;
+    now & mode | if shared { 0o020 } else { 0 }
+}
+
 /// Whether a file has more permissions than those for owner, group and others.
 fn has_acl(path: &Path) -> bool {
     let Ok(p) = c_path(path) else { return false };
     // SAFETY: both texts end with a zero, and without a buffer only the size is returned.
-    unsafe { libc::getxattr(p.as_ptr(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) > 0 }
+    unsafe { libc::getxattr(p.as_ptr(), ACL.as_ptr(), std::ptr::null_mut(), 0) > 0 }
 }
 
 /// Rename a file, and replace another one only if that is wanted.
@@ -283,9 +293,34 @@ pub fn delete_password(id: &str) {
     let _ = change_passwords(|all| drop(all.remove(id)));
 }
 
+/// Move to the trash of the desktop.
+pub fn recycle(path: &Path) -> io::Result<()> {
+    let out = std::process::Command::new("gio").arg("trash").arg("--").arg(path).output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(io::Error::other(format!("It could not be moved to the trash. {}", String::from_utf8_lossy(&o.stderr).trim()))),
+        Err(_) => Err(io::Error::other("This system has no trash. Use \"Delete permanently\"")),
+    }
+}
+
+/// Open a file with the program that belongs to it.
+pub fn open_file(path: &Path) -> io::Result<()> {
+    let mut c = std::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).spawn()?;
+    std::thread::spawn(move || c.wait());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_can_give_more_users_access() {
+        assert_eq!(final_mode(0o644, 0o644, true), 0o664);
+        assert_eq!(final_mode(0o600, 0o600, true), 0o600);
+        assert_eq!(final_mode(0o666, 0o644, false), 0o644);
+        assert_eq!(final_mode(0o640, 0o440, true), 0o440);
+    }
 
     #[test]
     fn the_innermost_mount_holds_a_folder() {

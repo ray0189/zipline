@@ -15,7 +15,7 @@ use clipboard::Clipboard;
 use dialogs::{Answer, ConnectionForm, Dialog, Dropped, Sharing};
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
-use files::{FileList, Sort, count};
+use files::{Can, FileList, Sort, count};
 use zipline::link::discover::Finder;
 use places::{Nearby, Place, kind_icon};
 use std::collections::HashMap;
@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use theme::*;
 use transfers::Card;
 use zipline::backend::{Entry, Store, is_permanent, local::Local, sftp};
+use zipline::delete::{Deletion, can_recycle};
 use zipline::engine::{self, Conflict};
 use zipline::link::{self, server::{Server, own_address}};
 use zipline::profile::{self, Kind, Profile, Settings};
@@ -37,7 +38,7 @@ pub enum Action {
     Local(String),
     /// A folder in the place that is open.
     Open(String),
-    OpenFile,
+    OpenFile(String),
     /// Show where a search result is.
     Location(String),
     /// Something typed into the address bar.
@@ -51,6 +52,10 @@ pub enum Action {
     Edit(Profile),
     Remove(String),
     NewFolder,
+    Rename,
+    Delete { forever: bool },
+    CopyPath,
+    Properties,
     SelectAll,
     Copy,
     Cut,
@@ -159,6 +164,10 @@ pub struct App {
     passwords: HashMap<String, String>,
     cards: Vec<Card>,
     dialog: Option<Dialog>,
+    /// Whether the open folder has a Recycle Bin.
+    recycle: Option<(String, bool)>,
+    /// The new path of something that is being renamed.
+    renaming: Option<Receiver<anyhow::Result<String>>>,
     /// Something to tell, and whether it is a problem.
     notice: Option<(String, bool)>,
     /// Set while a folder is shared, together with its code.
@@ -214,6 +223,8 @@ impl App {
             passwords: HashMap::new(),
             cards: vec![],
             dialog: None,
+            recycle: None,
+            renaming: None,
             notice: None,
             server: None,
             shared: vec![],
@@ -432,6 +443,24 @@ impl App {
     }
 
     /// Why nothing can be put into the open folder, if that is so.
+    /// Nobody wants to wait for a whole drive, and web pages do not say how much they hold.
+    fn countable(&self) -> bool {
+        self.conn.as_ref().map_or(!self.dir.is_empty(), |c| c.kind != Kind::Http)
+    }
+
+    /// Why nothing can be renamed or deleted here.
+    fn no_change(&self) -> Option<&'static str> {
+        if self.opening || self.store.is_none() {
+            Some("The folder is still being opened. Try again in a moment.")
+        } else if self.conn.as_ref().is_some_and(|c| c.kind == Kind::Http) {
+            Some("Nothing can be changed behind a web link.")
+        } else if self.conn.is_none() && self.dir.is_empty() {
+            Some("Drives cannot be renamed or deleted here.")
+        } else {
+            None
+        }
+    }
+
     fn no_target(&self) -> Option<&'static str> {
         if self.opening || self.store.is_none() {
             Some("The folder is still being opened. Try again in a moment.")
@@ -468,7 +497,42 @@ impl App {
                     self.load(store, self.conn.clone(), dir, Step::New);
                 }
             }
-            Action::OpenFile => self.notice = Some(("Zipline copies files but does not open them. Press Copy, then paste it where you need it.".into(), false)),
+            Action::OpenFile(path) => match &self.store {
+                Some(s) if s.is_local() => {
+                    if let Err(e) = zipline::os::open_file(path.as_ref()) {
+                        self.notice = Some((format!("{e}"), true));
+                    }
+                }
+                _ => self.notice = Some(("This file is on another computer. Press Copy, then paste it into a folder of this one to open it.".into(), false)),
+            },
+            Action::Rename => match (self.no_change(), self.list().chosen().as_slice(), self.store.clone()) {
+                (Some(why), ..) => self.notice = Some((why.into(), false)),
+                (_, [one], Some(store)) => self.dialog = Some(Dialog::Rename { entry: one.clone(), store, name: one.name.clone() }),
+                _ => {}
+            },
+            Action::Delete { forever } => {
+                let items = self.list().chosen();
+                match (self.no_change(), self.store.clone()) {
+                    (Some(why), _) => self.notice = Some((why.into(), false)),
+                    (None, Some(store)) if !items.is_empty() => {
+                        let recycle = !forever && can_recycle(&store, &items[0].path);
+                        self.dialog = Some(Dialog::Delete { items, store, recycle });
+                    }
+                    _ => {}
+                }
+            }
+            Action::CopyPath => {
+                let l: Vec<String> = self.list().chosen().into_iter().map(|e| e.path).collect();
+                if !l.is_empty() {
+                    self.ctx.copy_text(l.join("\n"));
+                }
+            }
+            Action::Properties => {
+                if let [one] = self.list().chosen().as_slice() {
+                    let store = self.store.clone().filter(|_| self.countable());
+                    self.dialog = Some(Dialog::Properties { entry: one.clone(), store, counter: Default::default() });
+                }
+            }
             Action::Location(path) => {
                 if let Some(dir) = self.store.as_ref().and_then(|s| s.parent(&path)) {
                     self.act(Action::Open(dir));
@@ -620,7 +684,30 @@ impl App {
     fn answer(&mut self, a: Answer) {
         let dialog = if matches!(a, Answer::Open) { None } else { self.dialog.take() };
         match a {
+            // It goes away by itself once it has really stopped.
+            Answer::Close if matches!(dialog, Some(Dialog::Deleting(_))) => {
+                if let Some(Dialog::Deleting(d)) = &dialog {
+                    d.cancel();
+                }
+                self.dialog = dialog;
+            }
             Answer::Open | Answer::Close => {}
+            Answer::Rename(name) => {
+                let Some(Dialog::Rename { entry, store, .. }) = dialog else { return };
+                let to = store.join(&store.parent(&entry.path).unwrap_or_default(), &name);
+                let (tx, rx) = channel();
+                self.renaming = Some(rx);
+                let ctx = self.ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(store.rename(&entry, &to).map(|_| to));
+                    ctx.request_repaint();
+                });
+            }
+            Answer::DeleteItems => {
+                let Some(Dialog::Delete { items, store, recycle }) = dialog else { return };
+                let ctx = self.ctx.clone();
+                self.dialog = Some(Dialog::Deleting(Deletion::start(store, items, recycle, move || ctx.request_repaint())));
+            }
             Answer::Connect { profile: p, password, remember } => {
                 self.stores.remove(&p.id);
                 self.passwords.insert(p.id.clone(), password.clone());
@@ -817,6 +904,7 @@ impl App {
     fn command_row(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let c = colors(ui);
         let some = self.list().has_selection();
+        let one = self.list().has_one();
         let target = self.no_target().is_none();
         ui.horizontal(|ui| {
             let mut command = |ui: &mut Ui, ic: &str, label: &str, enabled, hint: &str, action| {
@@ -830,6 +918,9 @@ impl App {
             command(ui, icon::SCISSORS, "Cut", some, "Move the selected items: cut, open another folder, paste (Ctrl+X)", Action::Cut);
             command(ui, icon::COPY, "Copy", some, "Copy the selected items: copy, open another folder, paste (Ctrl+C)", Action::Copy);
             command(ui, icon::CLIPBOARD, "Paste", target && self.clipboard.is_some(), "Put the copied items into this folder (Ctrl+V)", Action::Paste);
+            let change = some && self.no_change().is_none();
+            command(ui, icon::PENCIL_SIMPLE, "Rename", change && one, "Give the selected item another name (F2)", Action::Rename);
+            command(ui, icon::TRASH, "Delete", change, "Delete the selected items (Del)", Action::Delete { forever: false });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let dark = ui.visuals().dark_mode;
                 let (ic, label) = if dark { (icon::SUN, "Use light colours") } else { (icon::MOON, "Use dark colours") };
@@ -988,6 +1079,14 @@ impl App {
                 }
             };
             let (busy, failed, searching) = (self.loading.is_some(), self.error.is_some(), self.results.is_some());
+            let countable = self.countable();
+            let change = self.no_change().is_none();
+            // Asking the system takes a moment, so only once per folder.
+            if self.recycle.as_ref().is_none_or(|r| r.0 != dir) {
+                self.recycle = Some((dir.clone(), store.as_ref().is_some_and(|s| can_recycle(s, &dir))));
+            }
+            let recycle = change && self.conn.as_ref().is_none_or(|c| c.kind == Kind::Smb) && self.recycle.as_ref().is_some_and(|r| r.1);
+            let can = Can { paste: can_paste, change, recycle };
             let list = self.list();
             let height = ui.available_height() - 28.0;
             ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
@@ -996,7 +1095,7 @@ impl App {
                     let at = pos2(ui.max_rect().center().x, ui.max_rect().top() + 70.0);
                     ui.painter().text(at, Align2::CENTER_CENTER, "This folder is empty", TextStyle::Body.resolve(ui.style()), colors(ui).muted);
                 }
-                list.ui(ui, can_paste, folder, actions);
+                list.ui(ui, store.as_ref().filter(|_| countable), can, folder, actions);
             });
             status.insert(0, list.summary());
             if self.opening {
@@ -1038,6 +1137,9 @@ impl App {
                     Key::Escape => self.files.clear_selection(),
                     Key::Backspace if self.results.is_some() => actions.push(Action::StopSearch),
                     Key::Backspace => actions.push(Action::Up),
+                    Key::Delete if m.is_none() => actions.push(Action::Delete { forever: false }),
+                    Key::F2 => actions.push(Action::Rename),
+                    Key::Enter if m.alt => actions.push(Action::Properties),
                     Key::Enter if free => self.list().open_selected(actions),
                     _ if free && !m.command && !m.alt => {
                         if self.list().key(key, m.shift) && let Some(row) = focus {
@@ -1083,6 +1185,36 @@ impl App {
             }
             (why, _) => self.notice = Some((why.unwrap_or_default().into(), false)),
         }
+    }
+
+    /// Show the result of renaming and deleting.
+    fn settle_changes(&mut self) {
+        if let Some(r) = self.renaming.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.renaming = None;
+            match r {
+                Ok(path) => {
+                    self.changed();
+                    self.select_next = vec![path];
+                }
+                Err(e) => self.notice = Some((format!("{e:#}"), true)),
+            }
+        }
+        if let Some(Dialog::Deleting(d)) = &self.dialog && d.is_done() {
+            let (failed, why) = d.failures();
+            if failed > 0 {
+                self.notice = Some((format!("{} could not be deleted. {why}", count(failed, "item", "items")), true));
+            }
+            self.dialog = None;
+            self.changed();
+        }
+    }
+
+    /// Something in the open folder or in the search results is different now.
+    fn changed(&mut self) {
+        if self.results.is_some() {
+            self.typed_at = Some(Instant::now());
+        }
+        self.refresh();
     }
 
     fn settle_jobs(&mut self, ctx: &Context) {
@@ -1140,6 +1272,7 @@ impl App {
         self.receive();
         self.handle_drops(&ctx);
         self.settle_jobs(&ctx);
+        self.settle_changes();
         self.run_search(&ctx);
         let mut actions = vec![];
         self.keys(&ctx, &mut actions);

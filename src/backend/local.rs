@@ -117,6 +117,13 @@ impl Backend for Local {
         Ok(fs::remove_dir(path)?)
     }
 
+    fn rename(&self, entry: &Entry, to: &str) -> Result<()> {
+        os::rename(entry.path.as_ref(), to.as_ref(), false).map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => super::taken(),
+            _ => e.into(),
+        })
+    }
+
     fn open_read(&self, path: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>> {
         let mut f = File::open(path)?;
         if offset > 0 {

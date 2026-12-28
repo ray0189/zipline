@@ -16,6 +16,9 @@ It works like Windows Explorer: folders, drives and other computers on the left,
 
 - **Copy:** select files, press **Copy** (or Ctrl+C), open the folder where they should go, press **Paste** (Ctrl+V).
   **Cut** moves them. Files can also be dropped into the window.
+- **Details:** rest the mouse on a file or folder to see everything about it, including how big a folder is.
+- **Right-click** for Open, Rename (F2), Delete (Del), Copy path and Properties. On this PC, Delete uses the
+  Recycle Bin. On other computers and network drives there is none, so it is permanent there; Zipline asks first.
 - **Search:** type in the box at the top right. It looks into subfolders too, also on other computers.
   `*.jpg` finds all files with this ending.
 - **Other computers:** those that share something in your network appear on the left by themselves. Click one and

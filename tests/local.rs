@@ -384,3 +384,18 @@ fn permissions_are_kept_and_special_files_skipped() {
     assert_eq!((j.failure_count(), j.count.files_done.load(Relaxed)), (0, 1));
     assert_eq!(fs::read(d.dst("RUN.sh")).unwrap(), b"other");
 }
+
+/// Leaves a file in the Recycle Bin, so it only runs when somebody asks for it.
+#[test]
+#[ignore]
+fn deleted_files_go_to_the_recycle_bin() {
+    let d = Dirs::new("bin");
+    write(d.src("zipline test.txt"), b"x");
+    let items = local().list(&d.src("").to_string_lossy()).unwrap();
+    let j = zipline::delete::Deletion::start(local(), items, true, || {});
+    while !j.is_done() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!((j.deleted(), j.failures()), (1, (0, String::new())));
+    assert!(!d.src("zipline test.txt").exists());
+}

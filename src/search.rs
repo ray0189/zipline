@@ -1,9 +1,9 @@
-//! Finds files and folders by name, in a folder and everything below it.
+//! Finds files and folders by name, in a folder and everything below it, or counts what is there.
 
 use crate::backend::{Entry, Store};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// More results than this help nobody, and the search stops there.
@@ -71,7 +71,8 @@ struct Queue {
 
 struct Shared {
     store: Store,
-    matcher: Matcher,
+    /// Without one, everything is only counted.
+    matcher: Option<Matcher>,
     hidden: bool,
     queue: Mutex<Queue>,
     wake: Condvar,
@@ -79,6 +80,8 @@ struct Shared {
     count: AtomicUsize,
     folders: AtomicUsize,
     skipped: AtomicUsize,
+    files: AtomicUsize,
+    bytes: AtomicU64,
     stop: AtomicBool,
     full: AtomicBool,
     done: AtomicBool,
@@ -91,9 +94,18 @@ pub struct Search(Arc<Shared>);
 impl Search {
     /// Look for `query` in `dir`. `notify` is called when there is something new to show.
     pub fn start(store: Store, dir: String, query: &str, hidden: bool, notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::walk(store, dir, Some(Matcher::new(query)), hidden, notify)
+    }
+
+    /// Count the files in `dir` and everything below it, and add up their sizes.
+    pub fn measure(store: Store, dir: String, notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::walk(store, dir, None, true, notify)
+    }
+
+    fn walk(store: Store, dir: String, matcher: Option<Matcher>, hidden: bool, notify: impl Fn() + Send + Sync + 'static) -> Self {
         let shared = Arc::new(Shared {
             store,
-            matcher: Matcher::new(query),
+            matcher,
             hidden,
             queue: Mutex::new(Queue { dirs: [dir.clone()].into(), busy: 0 }),
             wake: Condvar::new(),
@@ -101,6 +113,8 @@ impl Search {
             count: 0.into(),
             folders: 0.into(),
             skipped: 0.into(),
+            files: 0.into(),
+            bytes: 0.into(),
             stop: false.into(),
             full: false.into(),
             done: false.into(),
@@ -135,6 +149,16 @@ impl Search {
     /// Folders that have been looked into.
     pub fn folders(&self) -> usize {
         self.0.folders.load(Relaxed)
+    }
+
+    /// Files that have been counted. Only [`Search::measure`] does that.
+    pub fn files(&self) -> usize {
+        self.0.files.load(Relaxed)
+    }
+
+    /// Their size.
+    pub fn bytes(&self) -> u64 {
+        self.0.bytes.load(Relaxed)
     }
 
     /// Folders that could not be opened.
@@ -215,8 +239,13 @@ impl Shared {
             if e.is_dir && !e.is_link {
                 below.push(e.path.clone());
             }
-            if self.matcher.matches(&e.name) {
-                hits.push(e);
+            match &self.matcher {
+                Some(m) if m.matches(&e.name) => hits.push(e),
+                None if !e.is_dir && !e.is_link => {
+                    self.files.fetch_add(1, Relaxed);
+                    self.bytes.fetch_add(e.size, Relaxed);
+                }
+                _ => {}
             }
         }
         if !hits.is_empty() && !self.stop.load(Relaxed) {

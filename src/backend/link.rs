@@ -189,6 +189,16 @@ impl Backend for Link {
         self.0.done(&Request::RemoveDir(path.into()))
     }
 
+    fn rename(&self, entry: &Entry, to: &str) -> Result<()> {
+        match self.0.done(&Request::Rename { from: entry.path.clone(), to: to.into() }) {
+            // Older versions hang up when they are asked for something they do not know.
+            Err(e) if e.downcast_ref::<std::io::Error>().is_none_or(|e| !matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::PermissionDenied | ErrorKind::NotFound | ErrorKind::InvalidInput)) && self.stat(&entry.path).is_ok() => {
+                Err(e.context("It could not be renamed. If Zipline on the other computer is older, update it there"))
+            }
+            r => r,
+        }
+    }
+
     fn open_read(&self, path: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>> {
         let mut w = self.0.take()?;
         let sent = w.put(&Request::Read { path: path.into(), offset, len }).and_then(|_| Ok(w.flush()?)).and_then(|_| w.reply());

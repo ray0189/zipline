@@ -85,6 +85,10 @@ pub trait Backend: Send + Sync {
     fn remove_file(&self, path: &str) -> Result<()>;
     /// Remove a folder only if it is empty.
     fn remove_empty_dir(&self, path: &str) -> Result<()>;
+    /// Give a file or folder another name in the same folder. Fails if that name is taken.
+    fn rename(&self, _entry: &Entry, _to: &str) -> Result<()> {
+        Err(err(ErrorKind::Unsupported, "Nothing can be renamed here"))
+    }
     /// Read `len` bytes from `offset`. `len == u64::MAX` reads to the end.
     fn open_read(&self, path: &str, offset: u64, len: u64) -> Result<Box<dyn Read + Send>>;
     /// Start writing a file in `parts` parts. Nothing shows up under `path` before `finish`.
@@ -145,6 +149,10 @@ pub trait Upload: Send + Sync {
 }
 
 pub type Store = Arc<dyn Backend>;
+
+fn taken() -> anyhow::Error {
+    err(ErrorKind::AlreadyExists, "There is already something with this name")
+}
 
 pub fn err(kind: ErrorKind, msg: impl Into<String>) -> anyhow::Error {
     io::Error::new(kind, msg.into()).into()
