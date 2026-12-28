@@ -99,7 +99,7 @@ impl Window {
     }
 
     fn path(&self, p: &str) -> String {
-        if p.is_empty() { self.root.to_string_lossy().into_owned() } else { self.root.join(p.replace('/', "\\")).to_string_lossy().into_owned() }
+        if p.is_empty() { self.root.to_string_lossy().into_owned() } else { p.split('/').fold(self.root.clone(), |a, n| a.join(n)).to_string_lossy().into_owned() }
     }
 
     fn select(&mut self, names: &[&str]) {

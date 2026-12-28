@@ -439,7 +439,7 @@ impl App {
             Some("These are search results. Close the search or open a folder first.")
         } else if self.conn.as_ref().is_some_and(|c| c.kind == Kind::Http) {
             Some("Files can only be copied from a web link, not to it. Open a folder first.")
-        } else if self.conn.is_none() && self.dir.is_empty() && cfg!(windows) {
+        } else if self.conn.is_none() && self.dir.is_empty() {
             Some("Open a drive or a folder first. Files cannot be put next to the drives.")
         } else {
             None
@@ -553,7 +553,7 @@ impl App {
             self.notice = Some(("A file behind a web link cannot be moved. Use Copy instead.".into(), false));
             return;
         }
-        if cut && self.conn.is_none() && self.dir.is_empty() && self.results.is_none() && cfg!(windows) {
+        if cut && self.conn.is_none() && self.dir.is_empty() && self.results.is_none() {
             self.notice = Some(("Drives cannot be moved. Use Copy instead.".into(), false));
             return;
         }
