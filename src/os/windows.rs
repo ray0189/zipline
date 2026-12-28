@@ -145,6 +145,11 @@ pub fn connect_share(share: &str, user: &str, password: &str) -> Result<()> {
 
 /// Give a finished file its real name.
 pub fn publish(tmp: &Path, dst: &Path, replace: bool, _mode: Option<u32>) -> io::Result<()> {
+    rename(tmp, dst, replace)
+}
+
+/// Rename a file, and replace another one only if that is wanted.
+pub fn rename(tmp: &Path, dst: &Path, replace: bool) -> io::Result<()> {
     if replace {
         return fs::rename(tmp, dst);
     }

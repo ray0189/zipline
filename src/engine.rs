@@ -1006,7 +1006,7 @@ impl Job {
     fn copy_local(&self, task: &mut FileTask, active: u64) -> Result<()> {
         let (from, to) = (&task.src.path.clone(), &task.dst.clone());
         // On the same volume, moving is just a rename.
-        if self.opts.move_files && os::publish(from.as_ref(), to.as_ref(), task.replace, task.src.mode).is_ok() {
+        if self.opts.move_files && os::rename(from.as_ref(), to.as_ref(), task.replace).is_ok() {
             self.advance(active, task.src.size as i64);
             return Ok(());
         }

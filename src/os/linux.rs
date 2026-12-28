@@ -182,9 +182,27 @@ pub fn publish(tmp: &Path, dst: &Path, replace: bool, mode: Option<u32>) -> io::
         if now & mode != now {
             let _ = fs::set_permissions(tmp, Permissions::from_mode(now & mode));
         }
+        // A shared folder can give further users access to everything inside of it (access control lists).
+        // The group bits limit what they may do, so the usual 644 would make each new file read-only for
+        // them. Files that were private stay private.
+        if mode & 0o240 == 0o240 && has_acl(tmp) {
+            let _ = fs::set_permissions(tmp, Permissions::from_mode(now & mode | 0o020));
+        }
     } else if replace && let Ok(old) = fs::metadata(dst) {
         let _ = fs::set_permissions(tmp, Permissions::from_mode(old.mode() & 0o777));
     }
+    rename(tmp, dst, replace)
+}
+
+/// Whether a file has more permissions than those for owner, group and others.
+fn has_acl(path: &Path) -> bool {
+    let Ok(p) = c_path(path) else { return false };
+    // SAFETY: both texts end with a zero, and without a buffer only the size is returned.
+    unsafe { libc::getxattr(p.as_ptr(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) > 0 }
+}
+
+/// Rename a file, and replace another one only if that is wanted.
+pub fn rename(tmp: &Path, dst: &Path, replace: bool) -> io::Result<()> {
     if replace {
         return fs::rename(tmp, dst);
     }
